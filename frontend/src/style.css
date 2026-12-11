@@ -1,0 +1,506 @@
+* {
+  box-sizing: border-box;
+}
+
+:root {
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #182230;
+  background: #f3f6fa;
+}
+
+body {
+  margin: 0;
+}
+
+.page {
+  width: min(1040px, calc(100% - 32px));
+  margin: 20px auto;
+  display: grid;
+  gap: 16px;
+}
+
+.panel {
+  background: #fff;
+  border: 1px solid #e3e8ef;
+  border-radius: 14px;
+  padding: 18px 22px;
+  box-shadow: 0 6px 20px rgba(20, 35, 55, 0.05);
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 24px;
+  line-height: 1.25;
+}
+
+h2 {
+  font-size: 16px;
+  margin: 0 0 10px;
+}
+
+.muted {
+  color: #5d6878;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.field-label {
+  display: block;
+  margin: 10px 0 8px;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.file-input-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.file-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  padding: 7px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  cursor: pointer;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.file-picker:hover {
+  border-color: #176b87;
+  box-shadow: 0 4px 12px rgba(23, 107, 135, 0.12);
+}
+
+.file-input-hidden:focus-visible + .file-picker {
+  outline: 2px solid #176b87;
+  outline-offset: 2px;
+}
+
+.file-picker-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: #e6f4f8;
+  color: #176b87;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.file-picker-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 220px;
+}
+
+.file-picker-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: #182230;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-picker-sub {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-picker-btn {
+  padding: 5px 11px;
+  border-radius: 7px;
+  background: #176b87;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 650;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease;
+}
+
+.file-picker:hover .file-picker-btn {
+  background: #12566d;
+}
+
+button {
+  margin-top: 12px;
+  padding: 9px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: #176b87;
+  color: white;
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.preview,
+.result {
+  margin-top: 14px;
+}
+
+.preview img,
+.result img {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 9px;
+  background: #f0f3f7;
+}
+
+.preview p,
+figcaption {
+  color: #687386;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.preview p {
+  margin: 6px 0 0;
+}
+
+.result {
+  padding: 14px 16px;
+  border-radius: 11px;
+  background: #f0faf4;
+}
+
+.result h2 {
+  color: #167342;
+}
+
+dl {
+  display: grid;
+  gap: 5px;
+  margin: 12px 0 0;
+  font-size: 13px;
+}
+
+dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+dt {
+  color: #5d6878;
+}
+
+dd {
+  margin: 0;
+  font-weight: 650;
+  text-align: right;
+}
+
+.error {
+  color: #b42318;
+  font-size: 13.5px;
+  margin-top: 10px;
+}
+
+.preview-note {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f0f3f7;
+  color: #5d6878;
+  font-size: 12.5px;
+}
+
+/* 1. Side-by-side Upload (Left) and Converted Result (Right) */
+.upload-split {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.25rem;
+  align-items: start;
+}
+
+.upload-split.has-result {
+  grid-template-columns: 1fr 1fr;
+}
+
+.upload-right.result {
+  margin-top: 0;
+}
+
+.result-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.65rem;
+}
+
+.result-header h2 {
+  margin: 0;
+}
+
+/* 2. Gallery: 5 compact images in a single row */
+.gallery-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  margin-bottom: 12px;
+}
+
+.gallery-header h2 {
+  margin: 0;
+}
+
+.gallery.gallery-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+
+/* 3. Hover Overlay Icons on Gallery Images */
+.gallery-card {
+  margin: 0;
+  min-width: 0;
+}
+
+.gallery-card figcaption {
+  margin-top: 6px;
+}
+
+.gallery-thumb {
+  position: relative;
+  border-radius: 9px;
+  overflow: hidden;
+  background: #f0f3f7;
+}
+
+.gallery-thumb img {
+  display: block;
+  width: 100%;
+  height: 112px;
+  object-fit: cover;
+}
+
+.thumb-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  opacity: 0;
+  transition: opacity 0.18s ease-in-out;
+}
+
+.gallery-card:hover .thumb-overlay,
+.gallery-card:focus-within .thumb-overlay {
+  opacity: 1;
+}
+
+.icon-btn {
+  width: 34px;
+  height: 34px;
+  margin-top: 0;
+  padding: 0;
+  border-radius: 50%;
+  border: none;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.15s ease, background-color 0.15s ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.icon-btn svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.icon-btn:hover:not(:disabled) {
+  transform: scale(1.08);
+}
+
+.icon-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.icon-download {
+  background-color: #ffffff;
+  color: #0f766e;
+}
+
+.icon-download:hover:not(:disabled) {
+  background-color: #ecfdf5;
+}
+
+.icon-delete {
+  background-color: #ffffff;
+  color: #dc2626;
+}
+
+.icon-delete:hover:not(:disabled) {
+  background-color: #fef2f2;
+}
+
+/* 4. Bottom-Right Numbered Pagination: Prev  1  2  Next */
+.pagination.pagination-right {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 12px;
+}
+
+.page-btn {
+  min-width: 30px;
+  height: 30px;
+  margin-top: 0;
+  padding: 0 0.55rem;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background-color: #ffffff;
+  color: #1e293b;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.page-btn:hover:not(:disabled):not(.active) {
+  background-color: #f1f5f9;
+}
+
+.page-btn.active {
+  background-color: #0f766e;
+  border-color: #0f766e;
+  color: #ffffff;
+}
+
+.page-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.page-ellipsis {
+  padding: 0 0.25rem;
+  color: #64748b;
+  font-size: 13px;
+}
+
+.icon-view {
+  background-color: #ffffff;
+  color: #176b87;
+}
+
+.icon-view:hover:not(:disabled) {
+  background-color: #e6f4f8;
+}
+
+.icon-close {
+  background-color: #f1f5f9;
+  color: #334155;
+}
+
+.icon-close:hover:not(:disabled) {
+  background-color: #e2e8f0;
+}
+
+/* Image Conversion Details Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 1000;
+}
+
+.modal-card {
+  width: min(480px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid #e3e8ef;
+  border-radius: 14px;
+  padding: 18px 20px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+}
+
+.modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.modal-header h2 {
+  margin: 0;
+  color: #167342;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-image {
+  display: block;
+  width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+  border-radius: 10px;
+  background: #f0f3f7;
+  margin-bottom: 12px;
+}
+
+/* Responsive fallback for smaller screens */
+@media (max-width: 900px) {
+  .upload-split.has-result {
+    grid-template-columns: 1fr;
+  }
+
+  .gallery.gallery-5 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .page {
+    margin: 14px auto;
+  }
+
+  .panel {
+    padding: 16px;
+  }
+
+  .gallery.gallery-5 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
