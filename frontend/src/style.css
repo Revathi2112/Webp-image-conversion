@@ -295,6 +295,12 @@ h2 {
   min-width: 0;
 }
 
+.result-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .result-check {
   width: 24px;
   height: 24px;
