@@ -4,18 +4,18 @@ const sharp = require("sharp");
 const path = require("path");
 const crypto = require("crypto");
 const fs = require("fs/promises");
+const os = require("os");
 const mongoose = require("mongoose");
 
 const Image = require("../models/Image");
 
 const router = express.Router();
 
-const MAX_FILE_SIZE = 3 * 1024 * 1024; // 3 MB
-const MAX_INPUT_PIXELS = 40_000_000;   // 40 million pixels safety limit
-const MAX_ANIMATED_FRAMES = 150;       // Max frames for animated images
+const MAX_ANIMATED_FRAMES = 150; // Max frames for animated images
 
-// Fallback quality steps used ONLY for non-WebP images if quality 80 is larger than original.
-const FALLBACK_QUALITIES = [70, 60, 50, 40];
+// Gentle fallback qualities (keeps high visual quality) used ONLY for non-WebP images
+// if quality 82 is larger than or equal to the original size.
+const FALLBACK_QUALITIES = [72, 62];
 
 // Verified native input formats supported by this Sharp/libvips build.
 const ALLOWED_FORMATS = new Set([
@@ -28,19 +28,18 @@ const ALLOWED_FORMATS = new Set([
     "heif" // Covers AVIF (and HEIC if an HEVC decoder is present)
 ]);
 
+// Stream uploaded files to OS temp directory so unlimited-size uploads don't exhaust RAM.
 const upload = multer({
-    storage: multer.memoryStorage(),
+    dest: os.tmpdir(),
     limits: {
-        fileSize: MAX_FILE_SIZE,
         files: 1
     }
 });
 
-// Reject SVGs that contain scripts, XML entities, or external URLs.
 function validateSvgSafety(buffer) {
     const svgText = buffer.toString("utf8");
     const forbiddenPatterns = [
-        /<!DOCTYPE/i,
+        /<!DOCTYPE[^>]*\[/i,
         /<!ENTITY/i,
         /<script\b/i,
         /<foreignObject\b/i,
@@ -55,7 +54,6 @@ function validateSvgSafety(buffer) {
 router.post("/upload", upload.single("image"), async (req, res) => {
     let outputPath = null;
     let convertedBuffer = null;
-    let bufferToSave = null;
 
     try {
         if (!req.file) {
@@ -65,20 +63,22 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-        if (!req.file.buffer || req.file.buffer.length === 0) {
+        if (!req.file.size || req.file.size === 0) {
             return res.status(400).json({
                 success: false,
                 message: "The uploaded file is empty."
             });
         }
 
-        // Step 1: Inspect the actual file bytes with Sharp (never trust extension or MIME type).
+        // Step 1: Inspect the actual file bytes with Sharp (unlimited pixels, ignore harmless EXIF warnings).
         let metadata;
         try {
-            metadata = await sharp(req.file.buffer, {
-                limitInputPixels: MAX_INPUT_PIXELS
+            metadata = await sharp(req.file.path, {
+                limitInputPixels: false,
+                failOn: "none"
             }).metadata();
         } catch (readError) {
+            console.error("Sharp metadata error:", readError.message);
             return res.status(400).json({
                 success: false,
                 message: "Invalid or corrupted image file. Please upload a supported image."
@@ -93,11 +93,14 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         }
 
         // Step 2: Format-specific safety checks.
-        if (metadata.format === "svg" && !validateSvgSafety(req.file.buffer)) {
-            return res.status(400).json({
-                success: false,
-                message: "SVG file contains unsafe scripts or external references and was rejected."
-            });
+        if (metadata.format === "svg") {
+            const svgBuffer = await fs.readFile(req.file.path);
+            if (!validateSvgSafety(svgBuffer)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "SVG file contains unsafe scripts or external references and was rejected."
+                });
+            }
         }
 
         const isAnimated =
@@ -111,9 +114,10 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-        // Step 3: Configure Sharp options based on format.
+        // Step 3: Configure Sharp options based on format (unlimited pixels).
         const sharpOptions = {
-            limitInputPixels: MAX_INPUT_PIXELS
+            limitInputPixels: false,
+            failOn: "none"
         };
 
         if (isAnimated) {
@@ -123,30 +127,59 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             sharpOptions.page = 0;
         }
 
-        const originalSize = req.file.buffer.length;
+        const originalSize = req.file.size;
         const isAlreadyWebp = metadata.format === "webp";
 
-        // Step 4: Decode and convert to WebP in memory (quality: 80 first).
+     // Use fast effort for large files (> 4 MB) so 10MB+ images convert quickly.
+        const encodingEffort = originalSize > 4 * 1024 * 1024 ? 2 : 4;
+
+        // Step 4: Decode and convert to high-quality, low-storage WebP.
         let outputInfo;
         try {
-            const firstPass = await sharp(req.file.buffer, sharpOptions)
+            const firstPass = await sharp(req.file.path, sharpOptions)
                 .rotate()
-                .webp({ quality: 80, effort: 6 })
+                .webp({
+                    quality: 82,
+                    alphaQuality: 90,
+                    effort: encodingEffort,
+                    smartSubsample: true
+                })
                 .toBuffer({ resolveWithObject: true });
 
             convertedBuffer = firstPass.data;
             outputInfo = firstPass.info;
 
-            // If non-WebP is still >= original size (e.g., an already-compressed JPEG),
-            // step down quality automatically until the WebP is smaller than the original.
+            // For small PNG/SVG graphics (<= 500 KB), also check lossless WebP (0% quality loss)
+            // and keep whichever WebP is smaller.
+            if ((metadata.format === "png" || metadata.format === "svg") && originalSize <= 500 * 1024) {
+                const losslessPass = await sharp(req.file.path, sharpOptions)
+                    .rotate()
+                    .webp({
+                        lossless: true,
+                        effort: encodingEffort
+                    })
+                    .toBuffer({ resolveWithObject: true });
+
+                if (losslessPass.data.length < convertedBuffer.length) {
+                    convertedBuffer = losslessPass.data;
+                    outputInfo = losslessPass.info;
+                }
+            }
+
+            // If non-WebP is still >= original size, gently step down quality
+            // while preserving high visual clarity.
             if (!isAlreadyWebp && convertedBuffer.length >= originalSize) {
                 for (const quality of FALLBACK_QUALITIES) {
-                    const nextPass = await sharp(req.file.buffer, sharpOptions)
+                    const nextPass = await sharp(req.file.path, sharpOptions)
                         .rotate()
-                        .webp({ quality, effort: 6 })
+                        .webp({
+                            quality,
+                            alphaQuality: 90,
+                            effort: 2,
+                            smartSubsample: true
+                        })
                         .toBuffer({ resolveWithObject: true });
 
-                    // Keep whichever buffer is smallest so far.
                     if (nextPass.data.length < convertedBuffer.length) {
                         convertedBuffer = null;
                         convertedBuffer = nextPass.data;
@@ -170,13 +203,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 });
             }
 
-            if (details.includes("pixel limit")) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Image dimensions are too large to process safely (max 40 million pixels)."
-                });
-            }
-
             return res.status(400).json({
                 success: false,
                 message: "Image could not be decoded or converted. The file may be corrupted or use an unsupported codec."
@@ -184,8 +210,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         }
 
         // Step 5: Smart Skip decision.
-        // - Non-WebP formats always save the converted WebP buffer.
-        // - Already-WebP uploads keep the original file if re-encoding was not smaller.
         const convertedWebpSize = convertedBuffer.length;
         const wasOptimized = !isAlreadyWebp || convertedWebpSize < originalSize;
 
@@ -199,29 +223,24 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         const finalFormat = "webp";
         const fileExtension = ".webp";
 
-        if (wasOptimized) {
-            bufferToSave = convertedBuffer;
-        } else {
-            // Only reached for already-WebP uploads when quality 80 was not smaller.
-            bufferToSave = req.file.buffer;
-            convertedBuffer = null;
-        }
-
-        const finalSize = bufferToSave.length;
-
-        // Step 6: Write the winning buffer to disk using a safe UUID filename.
+        // Step 6: Save the winning image to disk using a safe UUID filename.
         const uploadDirectory = path.join(__dirname, "../uploads/images");
         await fs.mkdir(uploadDirectory, { recursive: true });
 
         const fileName = `${crypto.randomUUID()}${fileExtension}`;
         outputPath = path.join(uploadDirectory, fileName);
 
-        await fs.writeFile(outputPath, bufferToSave);
+        let finalSize;
+        if (wasOptimized) {
+            await fs.writeFile(outputPath, convertedBuffer);
+            finalSize = convertedWebpSize;
+        } else {
+            // Smart Skip for already-WebP uploads: copy original file without re-encoding loss
+            await fs.copyFile(req.file.path, outputPath);
+            finalSize = originalSize;
+        }
 
-        // Release buffer references now that the file is safely on disk.
-        bufferToSave = null;
         convertedBuffer = null;
-        req.file.buffer = null;
 
         const originalFileName = path
             .basename(req.file.originalname || "uploaded-image")
@@ -272,23 +291,21 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             message: "Server error while saving the image."
         });
     } finally {
-        // Ensure all buffer references are cleared on every code path to prevent memory retention.
         convertedBuffer = null;
-        bufferToSave = null;
-        if (req.file) {
-            req.file.buffer = null;
+        if (req.file?.path) {
+            await fs.unlink(req.file.path).catch(() => {});
         }
     }
 });
 
-// GET /api/images?page=1&limit=12 (Paginated list)
+// GET /api/images?page=1&limit=5 (Paginated list)
 router.get("/", async (req, res) => {
     try {
         const parsedPage = Number.parseInt(req.query.page, 10);
         const parsedLimit = Number.parseInt(req.query.limit, 10);
 
         const page = Number.isNaN(parsedPage) || parsedPage < 1 ? 1 : parsedPage;
-       const limit = Number.isNaN(parsedLimit) || parsedLimit < 1
+        const limit = Number.isNaN(parsedLimit) || parsedLimit < 1
             ? 5
             : Math.min(parsedLimit, 50);
 
@@ -394,7 +411,6 @@ router.delete("/:id", async (req, res) => {
         try {
             await fs.unlink(filePath);
         } catch (unlinkError) {
-            // If file is already missing on disk, still allow DB cleanup
             if (unlinkError.code !== "ENOENT") {
                 throw unlinkError;
             }
@@ -416,18 +432,13 @@ router.delete("/:id", async (req, res) => {
     }
 });
 
-// Multer errors (for example, file too large) are handled here.
-
-// Multer errors (for example, file too large) are handled here.
+// Multer errors are handled here.
 router.use((error, req, res, next) => {
     if (error instanceof multer.MulterError) {
         let message = error.message;
-        if (error.code === "LIMIT_FILE_SIZE") {
-            message = "Image must be 3 MB or smaller.";
-        } else if (error.code === "LIMIT_FILE_COUNT") {
+        if (error.code === "LIMIT_FILE_COUNT") {
             message = "Please upload only one image at a time.";
         }
-
         return res.status(400).json({ success: false, message });
     }
 
