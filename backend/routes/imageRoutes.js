@@ -11,11 +11,9 @@ const Image = require("../models/Image");
 
 const router = express.Router();
 
-const MAX_ANIMATED_FRAMES = 150; // Max frames for animated images
-
-// Gentle fallback qualities (keeps high visual quality) used ONLY for non-WebP images
-// if quality 82 is larger than or equal to the original size.
-const FALLBACK_QUALITIES = [68, 62];
+const MAX_ANIMATED_FRAMES = 150;       // Max frames for animated images
+const TARGET_MAX_BYTES = 100 * 1024;   // 100 KB strict target output size
+const RESIZE_STEPS = [1600, 1280, 1024, 800, 640, 480, 360, 240];
 
 // Verified native input formats supported by this Sharp/libvips build.
 const ALLOWED_FORMATS = new Set([
@@ -129,17 +127,27 @@ router.post("/upload", upload.single("image"), async (req, res) => {
 
         const originalSize = req.file.size;
         const isAlreadyWebp = metadata.format === "webp";
+        const encodingEffort = originalSize > 2 * 1024 * 1024 ? 2 : 3;
 
-     // Use fast effort for large files (> 4 MB) so 10MB+ images convert quickly.
-        const encodingEffort = originalSize > 4 * 1024 * 1024 ? 2 : 4;
-
-       // Step 4: Decode and convert to high-quality, low-storage WebP.
+        // Step 4: Convert to WebP targeting <= 100 KB while preserving best possible visual clarity.
         let outputInfo;
         try {
-            const firstPass = await sharp(req.file.path, sharpOptions)
-                .rotate()
+            const origMaxDim = Math.max(metadata.width || 0, metadata.height || 0);
+
+            // Pre-cap giant >2MB static photos to 2048px on first pass so conversion stays fast
+            let initialPipeline = sharp(req.file.path, sharpOptions).rotate();
+            if (!isAnimated && originalSize > 2 * 1024 * 1024 && origMaxDim > 2048) {
+                initialPipeline = initialPipeline.resize({
+                    width: 2048,
+                    height: 2048,
+                    fit: "inside",
+                    withoutEnlargement: true
+                });
+            }
+
+            const firstPass = await initialPipeline
                 .webp({
-                    quality: 75,
+                    quality: 78,
                     alphaQuality: 85,
                     effort: encodingEffort,
                     smartSubsample: true
@@ -150,7 +158,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             outputInfo = firstPass.info;
 
             // For small PNG/SVG graphics (<= 500 KB), also check lossless WebP (0% quality loss)
-            // and keep whichever WebP is smaller.
             if ((metadata.format === "png" || metadata.format === "svg") && originalSize <= 500 * 1024) {
                 const losslessPass = await sharp(req.file.path, sharpOptions)
                     .rotate()
@@ -166,57 +173,120 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 }
             }
 
-            // Target at least 15% storage savings for non-WebP images before stopping.
-            const targetMaxSize = Math.floor(originalSize * 0.85);
-
-           if (!isAlreadyWebp && convertedBuffer.length > targetMaxSize) {
-                for (const quality of FALLBACK_QUALITIES) {
-                    const nextPass = await sharp(req.file.path, sharpOptions)
+            // If close to 100 KB (<= 250 KB), try gentle quality steps before resizing dimensions
+            if (convertedBuffer.length > TARGET_MAX_BYTES && convertedBuffer.length <= 250 * 1024) {
+                for (const quality of [68, 58]) {
+                    const qPass = await sharp(req.file.path, sharpOptions)
                         .rotate()
                         .webp({
                             quality,
-                            alphaQuality: 85,
+                            alphaQuality: 80,
                             effort: encodingEffort,
                             smartSubsample: true
                         })
                         .toBuffer({ resolveWithObject: true });
 
-                    if (nextPass.data.length < convertedBuffer.length) {
-                        convertedBuffer = null;
-                        convertedBuffer = nextPass.data;
-                        outputInfo = nextPass.info;
+                    if (qPass.data.length < convertedBuffer.length) {
+                        convertedBuffer = qPass.data;
+                        outputInfo = qPass.info;
                     }
 
-                    if (convertedBuffer.length <= targetMaxSize) {
+                    if (convertedBuffer.length <= TARGET_MAX_BYTES) {
                         break;
                     }
                 }
             }
 
-            // Smart max-dimension cap (2048px) ONLY for huge static non-WebP photos
-            // that still haven't saved at least 15% at original resolution.
-            const maxDim = Math.max(metadata.width || 0, metadata.height || 0);
-            if (!isAlreadyWebp && !isAnimated && convertedBuffer.length > targetMaxSize && maxDim > 2048) {
-                const resizedPass = await sharp(req.file.path, sharpOptions)
-                    .rotate()
-                    .resize({
-                        width: 2048,
-                        height: 2048,
-                        fit: "inside",
-                        withoutEnlargement: true
-                    })
-                    .webp({
-                        quality: 78,
-                        alphaQuality: 85,
-                        effort: encodingEffort,
-                        smartSubsample: true
-                    })
-                    .toBuffer({ resolveWithObject: true });
+            // If still > 100 KB on static images, step down dimensions cleanly at sharp quality 70
+            if (!isAnimated && convertedBuffer.length > TARGET_MAX_BYTES) {
+                const skipLargeSteps = convertedBuffer.length > 400 * 1024;
 
-                if (resizedPass.data.length < convertedBuffer.length) {
-                    convertedBuffer = null;
-                    convertedBuffer = resizedPass.data;
-                    outputInfo = resizedPass.info;
+                for (const maxSide of RESIZE_STEPS) {
+                    if (origMaxDim > 0 && maxSide >= origMaxDim) continue;
+                    if (skipLargeSteps && maxSide > 1024) continue;
+
+                    const rPass = await sharp(req.file.path, sharpOptions)
+                        .rotate()
+                        .resize({
+                            width: maxSide,
+                            height: maxSide,
+                            fit: "inside",
+                            withoutEnlargement: true
+                        })
+                        .webp({
+                            quality: 70,
+                            alphaQuality: 80,
+                            effort: encodingEffort,
+                            smartSubsample: true
+                        })
+                        .toBuffer({ resolveWithObject: true });
+
+                    if (rPass.data.length < convertedBuffer.length) {
+                        convertedBuffer = rPass.data;
+                        outputInfo = rPass.info;
+                    }
+
+                    if (convertedBuffer.length <= TARGET_MAX_BYTES) {
+                        break;
+                    }
+                }
+
+                // Final safety pass for ultra-dense images if still slightly > 100 KB at 240px
+                if (convertedBuffer.length > TARGET_MAX_BYTES) {
+                    for (const [size, q] of [[240, 50], [180, 40]]) {
+                        const finalPass = await sharp(req.file.path, sharpOptions)
+                            .rotate()
+                            .resize({
+                                width: size,
+                                height: size,
+                                fit: "inside",
+                                withoutEnlargement: true
+                            })
+                            .webp({
+                                quality: q,
+                                effort: 2,
+                                smartSubsample: true
+                            })
+                            .toBuffer({ resolveWithObject: true });
+
+                        if (finalPass.data.length < convertedBuffer.length) {
+                            convertedBuffer = finalPass.data;
+                            outputInfo = finalPass.info;
+                        }
+
+                        if (convertedBuffer.length <= TARGET_MAX_BYTES) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // For animated GIF/WebP still > 100 KB, resize cleanly so animation stays intact
+            if (isAnimated && convertedBuffer.length > TARGET_MAX_BYTES) {
+                for (const [size, q] of [[360, 55], [240, 45], [180, 40]]) {
+                    const animPass = await sharp(req.file.path, sharpOptions)
+                        .rotate()
+                        .resize({
+                            width: size,
+                            height: size,
+                            fit: "inside",
+                            withoutEnlargement: true
+                        })
+                        .webp({
+                            quality: q,
+                            alphaQuality: 70,
+                            effort: 2
+                        })
+                        .toBuffer({ resolveWithObject: true });
+
+                    if (animPass.data.length < convertedBuffer.length) {
+                        convertedBuffer = animPass.data;
+                        outputInfo = animPass.info;
+                    }
+
+                    if (convertedBuffer.length <= TARGET_MAX_BYTES) {
+                        break;
+                    }
                 }
             }
         } catch (convertError) {
@@ -237,9 +307,12 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-        // Step 5: Smart Skip decision.
+        // Step 5: Smart Skip only if original WebP was already <= 100 KB and smaller than re-encode.
         const convertedWebpSize = convertedBuffer.length;
-        const wasOptimized = !isAlreadyWebp || convertedWebpSize < originalSize;
+        const wasOptimized =
+            !isAlreadyWebp ||
+            originalSize > TARGET_MAX_BYTES ||
+            convertedWebpSize < originalSize;
 
         const detectedFormat =
             metadata.format === "heif" && metadata.compression === "av1"
@@ -263,7 +336,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             await fs.writeFile(outputPath, convertedBuffer);
             finalSize = convertedWebpSize;
         } else {
-            // Smart Skip for already-WebP uploads: copy original file without re-encoding loss
             await fs.copyFile(req.file.path, outputPath);
             finalSize = originalSize;
         }
