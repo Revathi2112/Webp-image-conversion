@@ -169,14 +169,14 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             // Target at least 15% storage savings for non-WebP images before stopping.
             const targetMaxSize = Math.floor(originalSize * 0.85);
 
-            if (!isAlreadyWebp && convertedBuffer.length > targetMaxSize) {
+           if (!isAlreadyWebp && convertedBuffer.length > targetMaxSize) {
                 for (const quality of FALLBACK_QUALITIES) {
                     const nextPass = await sharp(req.file.path, sharpOptions)
                         .rotate()
                         .webp({
                             quality,
                             alphaQuality: 85,
-                            effort: 2,
+                            effort: encodingEffort,
                             smartSubsample: true
                         })
                         .toBuffer({ resolveWithObject: true });
@@ -190,6 +190,33 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                     if (convertedBuffer.length <= targetMaxSize) {
                         break;
                     }
+                }
+            }
+
+            // Smart max-dimension cap (2048px) ONLY for huge static non-WebP photos
+            // that still haven't saved at least 15% at original resolution.
+            const maxDim = Math.max(metadata.width || 0, metadata.height || 0);
+            if (!isAlreadyWebp && !isAnimated && convertedBuffer.length > targetMaxSize && maxDim > 2048) {
+                const resizedPass = await sharp(req.file.path, sharpOptions)
+                    .rotate()
+                    .resize({
+                        width: 2048,
+                        height: 2048,
+                        fit: "inside",
+                        withoutEnlargement: true
+                    })
+                    .webp({
+                        quality: 78,
+                        alphaQuality: 85,
+                        effort: encodingEffort,
+                        smartSubsample: true
+                    })
+                    .toBuffer({ resolveWithObject: true });
+
+                if (resizedPass.data.length < convertedBuffer.length) {
+                    convertedBuffer = null;
+                    convertedBuffer = resizedPass.data;
+                    outputInfo = resizedPass.info;
                 }
             }
         } catch (convertError) {
