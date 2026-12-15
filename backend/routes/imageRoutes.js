@@ -6,7 +6,7 @@ const crypto = require("crypto");
 const fs = require("fs/promises");
 const os = require("os");
 const mongoose = require("mongoose");
-const archiver = require("archiver");
+const JSZip = require("jszip");
 
 const Image = require("../models/Image");
 
@@ -508,28 +508,17 @@ router.post("/download-zip", async (req, res) => {
             });
         }
 
-        res.setHeader("Content-Type", "application/zip");
-        res.setHeader("Content-Disposition", 'attachment; filename="converted-webp-images.zip"');
-
-        const archive = archiver("zip", { zlib: { level: 6 } });
-        archive.on("error", (archiveError) => {
-            console.error("ZIP archive error:", archiveError);
-            if (!res.headersSent) {
-                res.status(500).json({ success: false, message: "Could not create ZIP file." });
-            } else {
-                res.end();
-            }
-        });
-
-        archive.pipe(res);
-
+        const zip = new JSZip();
         const usedNames = new Map();
+        let addedCount = 0;
+
         for (const image of images) {
             const safeStoredName = path.basename(image.fileName);
             const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
 
+            let fileBuffer;
             try {
-                await fs.access(filePath);
+                fileBuffer = await fs.readFile(filePath);
             } catch {
                 continue;
             }
@@ -544,22 +533,34 @@ router.post("/download-zip", async (req, res) => {
             usedNames.set(`${baseName}${ext}`, count);
             const entryName = count === 1 ? `${baseName}${ext}` : `${baseName} (${count})${ext}`;
 
-            archive.file(filePath, { name: entryName });
+            zip.file(entryName, fileBuffer);
+            addedCount += 1;
         }
 
-        await archive.finalize();
-    } catch (error) {
-        console.error("Batch ZIP download error:", error);
-        if (!res.headersSent) {
-            return res.status(500).json({
+        if (addedCount === 0) {
+            return res.status(404).json({
                 success: false,
-                message: "Could not create ZIP file."
+                message: "Image files are no longer available on the server."
             });
         }
+
+        const zipBuffer = await zip.generateAsync({
+            type: "nodebuffer",
+            compression: "DEFLATE",
+            compressionOptions: { level: 6 }
+        });
+
+        res.setHeader("Content-Type", "application/zip");
+        res.setHeader("Content-Disposition", 'attachment; filename="converted-webp-images.zip"');
+        return res.send(zipBuffer);
+    } catch (error) {
+        console.error("Batch ZIP download error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Could not create ZIP file."
+        });
     }
 });
-
-// DELETE /api/images/:id (Removes file from disk and record from MongoDB)
 
 // DELETE /api/images/:id (Removes file from disk and record from MongoDB)
 router.delete("/:id", async (req, res) => {

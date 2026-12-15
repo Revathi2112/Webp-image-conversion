@@ -375,6 +375,19 @@ export default function App() {
     }
   }
 
+  function handleRemoveBatchItem(itemId) {
+    setBatchItems((prev) => {
+      const target = prev.find((entry) => entry.id === itemId);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+        batchPreviewsRef.current = batchPreviewsRef.current.filter(
+          (url) => url !== target.previewUrl
+        );
+      }
+      return prev.filter((entry) => entry.id !== itemId);
+    });
+  }
+
   async function handleDelete(imageId) {
     const confirmed = window.confirm("Are you sure you want to delete this image?");
     if (!confirmed) return;
@@ -792,7 +805,7 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="batch-row-actions">
+                     <div className="batch-row-actions">
                         {item.status === "uploading" && (
                           <span className="batch-spinner" aria-label="Converting" />
                         )}
@@ -827,6 +840,20 @@ export default function App() {
                             </button>
                           </>
                         )}
+
+                        <button
+                          type="button"
+                          className="icon-btn icon-close"
+                          title="Remove from list"
+                          aria-label={`Remove ${item.file.name}`}
+                          disabled={loading}
+                          onClick={() => handleRemoveBatchItem(item.id)}
+                        >
+                          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </button>
                       </div>
                     </div>
                   );
