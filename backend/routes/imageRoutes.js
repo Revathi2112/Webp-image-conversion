@@ -15,7 +15,7 @@ const MAX_ANIMATED_FRAMES = 150; // Max frames for animated images
 
 // Gentle fallback qualities (keeps high visual quality) used ONLY for non-WebP images
 // if quality 82 is larger than or equal to the original size.
-const FALLBACK_QUALITIES = [72, 62];
+const FALLBACK_QUALITIES = [68, 62];
 
 // Verified native input formats supported by this Sharp/libvips build.
 const ALLOWED_FORMATS = new Set([
@@ -133,14 +133,14 @@ router.post("/upload", upload.single("image"), async (req, res) => {
      // Use fast effort for large files (> 4 MB) so 10MB+ images convert quickly.
         const encodingEffort = originalSize > 4 * 1024 * 1024 ? 2 : 4;
 
-        // Step 4: Decode and convert to high-quality, low-storage WebP.
+       // Step 4: Decode and convert to high-quality, low-storage WebP.
         let outputInfo;
         try {
             const firstPass = await sharp(req.file.path, sharpOptions)
                 .rotate()
                 .webp({
-                    quality: 82,
-                    alphaQuality: 90,
+                    quality: 75,
+                    alphaQuality: 85,
                     effort: encodingEffort,
                     smartSubsample: true
                 })
@@ -166,15 +166,16 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 }
             }
 
-            // If non-WebP is still >= original size, gently step down quality
-            // while preserving high visual clarity.
-            if (!isAlreadyWebp && convertedBuffer.length >= originalSize) {
+            // Target at least 15% storage savings for non-WebP images before stopping.
+            const targetMaxSize = Math.floor(originalSize * 0.85);
+
+            if (!isAlreadyWebp && convertedBuffer.length > targetMaxSize) {
                 for (const quality of FALLBACK_QUALITIES) {
                     const nextPass = await sharp(req.file.path, sharpOptions)
                         .rotate()
                         .webp({
                             quality,
-                            alphaQuality: 90,
+                            alphaQuality: 85,
                             effort: 2,
                             smartSubsample: true
                         })
@@ -186,7 +187,7 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                         outputInfo = nextPass.info;
                     }
 
-                    if (convertedBuffer.length < originalSize) {
+                    if (convertedBuffer.length <= targetMaxSize) {
                         break;
                     }
                 }
