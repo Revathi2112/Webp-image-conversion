@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const fs = require("fs/promises");
 const os = require("os");
 const mongoose = require("mongoose");
+const archiver = require("archiver");
 
 const Image = require("../models/Image");
 
@@ -476,7 +477,7 @@ router.get("/:id/download", async (req, res) => {
             .replace(/[^a-zA-Z0-9._-]/g, "_");
         const downloadName = `${baseName || "converted-image"}.${image.format || "webp"}`;
 
-        return res.download(filePath, downloadName);
+    return res.download(filePath, downloadName);
     } catch (error) {
         console.error("Image download error:", error);
         return res.status(500).json({
@@ -485,6 +486,80 @@ router.get("/:id/download", async (req, res) => {
         });
     }
 });
+
+// POST /api/images/download-zip (Downloads multiple converted images as a single ZIP)
+router.post("/download-zip", async (req, res) => {
+    try {
+        const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+        const validIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id)).slice(0, 50);
+
+        if (validIds.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "No valid image IDs provided for ZIP download."
+            });
+        }
+
+        const images = await Image.find({ _id: { $in: validIds } });
+        if (images.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "No matching images found."
+            });
+        }
+
+        res.setHeader("Content-Type", "application/zip");
+        res.setHeader("Content-Disposition", 'attachment; filename="converted-webp-images.zip"');
+
+        const archive = archiver("zip", { zlib: { level: 6 } });
+        archive.on("error", (archiveError) => {
+            console.error("ZIP archive error:", archiveError);
+            if (!res.headersSent) {
+                res.status(500).json({ success: false, message: "Could not create ZIP file." });
+            } else {
+                res.end();
+            }
+        });
+
+        archive.pipe(res);
+
+        const usedNames = new Map();
+        for (const image of images) {
+            const safeStoredName = path.basename(image.fileName);
+            const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
+
+            try {
+                await fs.access(filePath);
+            } catch {
+                continue;
+            }
+
+            const baseName = path
+                .parse(image.originalFileName || "converted-image")
+                .name
+                .replace(/[^a-zA-Z0-9._-]/g, "_") || "converted-image";
+            const ext = `.${image.format || "webp"}`;
+
+            const count = (usedNames.get(`${baseName}${ext}`) || 0) + 1;
+            usedNames.set(`${baseName}${ext}`, count);
+            const entryName = count === 1 ? `${baseName}${ext}` : `${baseName} (${count})${ext}`;
+
+            archive.file(filePath, { name: entryName });
+        }
+
+        await archive.finalize();
+    } catch (error) {
+        console.error("Batch ZIP download error:", error);
+        if (!res.headersSent) {
+            return res.status(500).json({
+                success: false,
+                message: "Could not create ZIP file."
+            });
+        }
+    }
+});
+
+// DELETE /api/images/:id (Removes file from disk and record from MongoDB)
 
 // DELETE /api/images/:id (Removes file from disk and record from MongoDB)
 router.delete("/:id", async (req, res) => {

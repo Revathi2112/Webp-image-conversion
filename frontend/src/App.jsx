@@ -6,6 +6,7 @@ const ALLOWED_EXTENSIONS = [
 ];
 
 const IMAGES_PER_PAGE = 5;
+const MAX_BATCH_FILES = 20;
 
 function getPageNumbers(currentPage, totalPages) {
   if (totalPages <= 7) {
@@ -29,12 +30,19 @@ function getPageNumbers(currentPage, totalPages) {
 }
 
 export default function App() {
+  // Single-image state
   const [file, setFile] = useState(null);
   const [localPreview, setLocalPreview] = useState("");
   const [previewFailed, setPreviewFailed] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
   const [uploadedImage, setUploadedImage] = useState(null);
   const [statusMessage, setStatusMessage] = useState("");
+
+  // Multi-image batch state
+  const [batchItems, setBatchItems] = useState([]);
+  const [zipLoading, setZipLoading] = useState(false);
+
+  // Shared UI & gallery state
+  const [isDragging, setIsDragging] = useState(false);
   const [images, setImages] = useState([]);
   const [page, setPage] = useState(1);
   const [pagination, setPagination] = useState({
@@ -50,13 +58,21 @@ export default function App() {
   const [error, setError] = useState("");
   const [galleryError, setGalleryError] = useState("");
   const [viewedImage, setViewedImage] = useState(null);
+
   const fileInputRef = useRef(null);
+  const batchPreviewsRef = useRef([]);
 
   useEffect(() => {
     return () => {
       if (localPreview) URL.revokeObjectURL(localPreview);
     };
   }, [localPreview]);
+
+  useEffect(() => {
+    return () => {
+      batchPreviewsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, []);
 
   useEffect(() => {
     if (!viewedImage) return;
@@ -97,42 +113,89 @@ export default function App() {
     return ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
   }
 
-  function selectFile(chosenFile, inputElement = null) {
+  function validateFileChoice(chosenFile) {
+    if (!chosenFile) return "No file selected.";
+    if (chosenFile.size === 0) return "The selected file is empty.";
+
+    const isImageMime = chosenFile.type.startsWith("image/");
+    if (chosenFile.type && !isImageMime && !hasAllowedExtension(chosenFile.name)) {
+      return "Unsupported format. Use JPG, PNG, WebP, GIF, TIFF, AVIF, or SVG.";
+    }
+    return null;
+  }
+
+  function clearBatchPreviews() {
+    batchPreviewsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    batchPreviewsRef.current = [];
+  }
+
+  function handleSelectedFiles(fileList, inputElement = null) {
+    const chosenFiles = Array.from(fileList || []);
     setError("");
     setUploadedImage(null);
     setStatusMessage("");
     setPreviewFailed(false);
 
-    if (!chosenFile) {
+    if (chosenFiles.length === 0) {
+      clearBatchPreviews();
+      setBatchItems([]);
       setFile(null);
       setLocalPreview("");
       return;
     }
 
-    if (chosenFile.size === 0) {
-      setError("The selected file is empty.");
-      if (inputElement) inputElement.value = "";
-      setFile(null);
-      setLocalPreview("");
+    // Single-file mode (preserves side-by-side studio comparison)
+    if (chosenFiles.length === 1) {
+      clearBatchPreviews();
+      setBatchItems([]);
+
+      const singleFile = chosenFiles[0];
+      const validationError = validateFileChoice(singleFile);
+      if (validationError) {
+        setError(validationError);
+        if (inputElement) inputElement.value = "";
+        setFile(null);
+        setLocalPreview("");
+        return;
+      }
+
+      setFile(singleFile);
+      setLocalPreview(URL.createObjectURL(singleFile));
       return;
     }
 
-    const isImageMime = chosenFile.type.startsWith("image/");
-    if (chosenFile.type && !isImageMime && !hasAllowedExtension(chosenFile.name)) {
-      setError("Please choose a valid image file (JPG, PNG, WebP, GIF, TIFF, AVIF, or SVG).");
-      if (inputElement) inputElement.value = "";
-      setFile(null);
-      setLocalPreview("");
-      return;
+    // Multi-file batch mode
+    setFile(null);
+    setLocalPreview("");
+    clearBatchPreviews();
+
+    let filesToQueue = chosenFiles;
+    if (chosenFiles.length > MAX_BATCH_FILES) {
+      setError(`You can convert up to ${MAX_BATCH_FILES} images per batch. The first ${MAX_BATCH_FILES} were added.`);
+      filesToQueue = chosenFiles.slice(0, MAX_BATCH_FILES);
     }
 
-    setFile(chosenFile);
-    setLocalPreview(URL.createObjectURL(chosenFile));
+    const newBatch = filesToQueue.map((itemFile, idx) => {
+      const validationError = validateFileChoice(itemFile);
+      const previewUrl = validationError ? "" : URL.createObjectURL(itemFile);
+      if (previewUrl) batchPreviewsRef.current.push(previewUrl);
+
+      return {
+        id: `${Date.now()}-${idx}-${itemFile.name}`,
+        file: itemFile,
+        previewUrl,
+        previewFailed: false,
+        status: validationError ? "error" : "pending", // pending | uploading | done | error
+        error: validationError || "",
+        result: null
+      };
+    });
+
+    setBatchItems(newBatch);
   }
 
   function handleFileChange(event) {
-    const chosenFile = event.target.files?.[0];
-    selectFile(chosenFile, event.target);
+    handleSelectedFiles(event.target.files, event.target);
   }
 
   function handleDragOver(event) {
@@ -148,18 +211,16 @@ export default function App() {
   function handleDrop(event) {
     event.preventDefault();
     setIsDragging(false);
-    const droppedFile = event.dataTransfer?.files?.[0];
-    if (droppedFile) {
-      selectFile(droppedFile, fileInputRef.current);
+    if (event.dataTransfer?.files?.length) {
+      handleSelectedFiles(event.dataTransfer.files, fileInputRef.current);
     }
   }
 
   useEffect(() => {
     function handlePaste(event) {
       if (viewedImage) return;
-      const pastedFile = event.clipboardData?.files?.[0];
-      if (pastedFile) {
-        selectFile(pastedFile, fileInputRef.current);
+      if (event.clipboardData?.files?.length) {
+        handleSelectedFiles(event.clipboardData.files, fileInputRef.current);
       }
     }
     window.addEventListener("paste", handlePaste);
@@ -204,6 +265,60 @@ export default function App() {
     }
   }
 
+  async function handleBatchUpload() {
+    const pendingItems = batchItems.filter((item) => item.status === "pending");
+    if (pendingItems.length === 0) return;
+
+    setLoading(true);
+    setError("");
+
+    for (const item of pendingItems) {
+      setBatchItems((prev) =>
+        prev.map((entry) =>
+          entry.id === item.id ? { ...entry, status: "uploading", error: "" } : entry
+        )
+      );
+
+      const formData = new FormData();
+      formData.append("image", item.file);
+
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/images/upload`, {
+          method: "POST",
+          body: formData
+        });
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.message || "Conversion failed.");
+        }
+
+        setBatchItems((prev) =>
+          prev.map((entry) =>
+            entry.id === item.id
+              ? { ...entry, status: "done", result: data.image }
+              : entry
+          )
+        );
+      } catch (uploadError) {
+        setBatchItems((prev) =>
+          prev.map((entry) =>
+            entry.id === item.id
+              ? { ...entry, status: "error", error: uploadError.message || "Failed." }
+              : entry
+          )
+        );
+      }
+    }
+
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+
+    setLoading(false);
+    await loadImages(1);
+  }
+
   function handleDownload(imageId) {
     if (!imageId) return;
     const link = document.createElement("a");
@@ -211,6 +326,53 @@ export default function App() {
     document.body.appendChild(link);
     link.click();
     link.remove();
+  }
+
+  async function handleDownloadAllZip() {
+    const doneIds = batchItems
+      .filter((item) => item.status === "done" && item.result?._id)
+      .map((item) => item.result._id);
+
+    if (doneIds.length === 0) return;
+
+    setZipLoading(true);
+    setError("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/images/download-zip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: doneIds })
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || "Could not generate ZIP download.");
+      }
+
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "converted-webp-images.zip";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (zipError) {
+      setError(zipError.message || "Could not download ZIP.");
+    } finally {
+      setZipLoading(false);
+    }
+  }
+
+  function handleClearBatch() {
+    clearBatchPreviews();
+    setBatchItems([]);
+    setError("");
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
   }
 
   async function handleDelete(imageId) {
@@ -238,6 +400,8 @@ export default function App() {
       if (viewedImage?._id === imageId) {
         setViewedImage(null);
       }
+
+      setBatchItems((prev) => prev.filter((item) => item.result?._id !== imageId));
 
       const nextPage = images.length === 1 && page > 1 ? page - 1 : page;
       await loadImages(nextPage);
@@ -291,6 +455,17 @@ export default function App() {
     return "WebP";
   }
 
+  const batchPendingCount = batchItems.filter((item) => item.status === "pending").length;
+  const batchDoneItems = batchItems.filter((item) => item.status === "done" && item.result);
+  const batchTotalOriginal = batchDoneItems.reduce(
+    (sum, item) => sum + (item.result.originalSize || 0),
+    0
+  );
+  const batchTotalFinal = batchDoneItems.reduce(
+    (sum, item) => sum + (item.result.finalSize ?? item.result.convertedSize ?? 0),
+    0
+  );
+
   return (
     <div className="app-shell">
       <main className="page">
@@ -306,10 +481,10 @@ export default function App() {
               </span>
               <div>
                 <h1>Automatic WebP conversion</h1>
-                <p className="subtitle">Fast, high-efficiency WebP optimization for any image</p>
+                <p className="subtitle">Fast, high-efficiency WebP optimization for single or multiple images</p>
               </div>
             </div>
-           <div className="format-chips" aria-label="Supported formats">
+            <div className="format-chips" aria-label="Supported formats">
               <span>JPG</span>
               <span>PNG</span>
               <span>GIF</span>
@@ -318,11 +493,12 @@ export default function App() {
             </div>
           </header>
 
-          {/* Full-width Dropzone Bar */}
+          {/* Full-width Dropzone Bar (supports multiple files) */}
           <input
             ref={fileInputRef}
             id="image"
             type="file"
+            multiple
             className="file-input-hidden"
             accept=".jpg,.jpeg,.jfif,.png,.webp,.gif,.tif,.tiff,.avif,.svg,.heic,.heif,image/*"
             onChange={handleFileChange}
@@ -330,7 +506,7 @@ export default function App() {
 
           <label
             htmlFor="image"
-            className={`dropzone ${isDragging ? "is-dragging" : ""} ${file ? "has-file" : ""}`}
+            className={`dropzone ${isDragging ? "is-dragging" : ""} ${file || batchItems.length > 0 ? "has-file" : ""}`}
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
@@ -344,21 +520,29 @@ export default function App() {
             </span>
             <span className="dropzone-text">
               <span className="dropzone-title">
-                {file ? file.name : "Drop an image here, or browse"}
+                {batchItems.length > 0
+                  ? `${batchItems.length} images selected`
+                  : file
+                    ? file.name
+                    : "Drop one or multiple images here, or browse"}
               </span>
               <span className="dropzone-sub">
-                {file
-                  ? `${formatSize(file.size)} · Click, drop, or press Ctrl+V to replace`
-                  : "Supports JPG, PNG, WebP, GIF, TIFF, AVIF, SVG · or paste with Ctrl+V"}
+                {batchItems.length > 0
+                  ? "Click or drop to select a different batch"
+                  : file
+                    ? `${formatSize(file.size)} · Click, drop, or press Ctrl+V to replace`
+                    : "Supports JPG, PNG, WebP, GIF, TIFF, AVIF, SVG · Up to 20 images at once"}
               </span>
             </span>
-            <span className="dropzone-cta">{file ? "Change file" : "Browse"}</span>
+            <span className="dropzone-cta">
+              {file || batchItems.length > 0 ? "Change files" : "Browse"}
+            </span>
           </label>
 
           {error && <p className="error" role="alert">{error}</p>}
 
-          {/* Aligned Before (Left) & After (Right) Comparison Area */}
-          {(localPreview || uploadedImage) && (
+          {/* Single-Image Before & After Comparison */}
+          {batchItems.length === 0 && (localPreview || uploadedImage) && (
             <div className={uploadedImage ? "upload-split has-result" : "upload-split"}>
               {localPreview && (
                 <div className="compare-card preview-card">
@@ -427,7 +611,7 @@ export default function App() {
                       <h2>{statusMessage || "Processed successfully"}</h2>
                     </div>
 
-                   <div className="result-header-actions">
+                    <div className="result-header-actions">
                       <button
                         type="button"
                         className="icon-btn icon-view"
@@ -480,6 +664,174 @@ export default function App() {
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Multi-Image Batch Queue (TinyPNG / ILoveIMG Style) */}
+          {batchItems.length > 0 && (
+            <div className="batch-section">
+              <div className="batch-toolbar">
+                <div className="batch-summary">
+                  <strong>
+                    {batchDoneItems.length > 0
+                      ? `${batchDoneItems.length} of ${batchItems.length} converted`
+                      : `${batchItems.length} images ready`}
+                  </strong>
+                  {batchDoneItems.length > 0 && batchTotalOriginal > 0 && (
+                    <span className="savings-pill">
+                      {formatSize(batchTotalOriginal)} → {formatSize(batchTotalFinal)} (
+                      {getSavingsBadge(batchTotalOriginal, batchTotalFinal, true)})
+                    </span>
+                  )}
+                </div>
+
+                <div className="batch-toolbar-actions">
+                  {batchPendingCount > 0 && (
+                    <button
+                      type="button"
+                      className="btn-primary btn-compact"
+                      onClick={handleBatchUpload}
+                      disabled={loading}
+                    >
+                      {loading ? (
+                        <>
+                          <span className="spinner" aria-hidden="true" />
+                          Converting...
+                        </>
+                      ) : (
+                        <>Convert all ({batchPendingCount})</>
+                      )}
+                    </button>
+                  )}
+
+                  {batchDoneItems.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-zip"
+                      onClick={handleDownloadAllZip}
+                      disabled={zipLoading || loading}
+                    >
+                      {zipLoading ? (
+                        <>
+                          <span className="spinner" aria-hidden="true" />
+                          Zipping...
+                        </>
+                      ) : (
+                        <>
+                          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                            <polyline points="7 10 12 15 17 10" />
+                            <line x1="12" y1="15" x2="12" y2="3" />
+                          </svg>
+                          Download all (.zip)
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={handleClearBatch}
+                    disabled={loading}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div className="batch-list">
+                {batchItems.map((item) => {
+                  const resImg = item.result;
+                  const finalBytes = resImg ? (resImg.finalSize ?? resImg.convertedSize) : null;
+
+                  return (
+                    <div key={item.id} className={`batch-row status-${item.status}`}>
+                      <div className="batch-thumb">
+                        {resImg ? (
+                          <img
+                            src={`${API_BASE_URL}${resImg.imageUrl}`}
+                            alt={getConvertedFileName(resImg)}
+                          />
+                        ) : item.previewUrl && !item.previewFailed ? (
+                          <img
+                            src={item.previewUrl}
+                            alt={item.file.name}
+                            onError={() =>
+                              setBatchItems((prev) =>
+                                prev.map((entry) =>
+                                  entry.id === item.id ? { ...entry, previewFailed: true } : entry
+                                )
+                              )
+                            }
+                          />
+                        ) : (
+                          <span className="batch-thumb-placeholder">IMG</span>
+                        )}
+                      </div>
+
+                      <div className="batch-info">
+                        <span className="batch-name" title={resImg ? getConvertedFileName(resImg) : item.file.name}>
+                          {resImg ? getConvertedFileName(resImg) : item.file.name}
+                        </span>
+                        <span className="batch-meta">
+                          {item.status === "pending" && `${formatSize(item.file.size)} · Waiting to convert`}
+                          {item.status === "uploading" && `${formatSize(item.file.size)} · Converting to WebP...`}
+                          {item.status === "done" && resImg && (
+                            <>
+                              {formatSize(resImg.originalSize)} → <strong>{formatSize(finalBytes)}</strong>
+                              {" · "}
+                              <span className="batch-saved-text">
+                                {getSavingsBadge(resImg.originalSize, finalBytes, resImg.wasOptimized)}
+                              </span>
+                            </>
+                          )}
+                          {item.status === "error" && (
+                            <span className="batch-error-text">{item.error}</span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="batch-row-actions">
+                        {item.status === "uploading" && (
+                          <span className="batch-spinner" aria-label="Converting" />
+                        )}
+
+                        {item.status === "done" && resImg && (
+                          <>
+                            <button
+                              type="button"
+                              className="icon-btn icon-view"
+                              title="View conversion info"
+                              aria-label={`View info for ${getConvertedFileName(resImg)}`}
+                              onClick={() => setViewedImage(resImg)}
+                            >
+                              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                                <circle cx="12" cy="12" r="3" />
+                              </svg>
+                            </button>
+
+                            <button
+                              type="button"
+                              className="icon-btn icon-download"
+                              title="Download WebP"
+                              aria-label={`Download ${getConvertedFileName(resImg)}`}
+                              onClick={() => handleDownload(resImg._id)}
+                            >
+                              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                <polyline points="7 10 12 15 17 10" />
+                                <line x1="12" y1="15" x2="12" y2="3" />
+                              </svg>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </section>

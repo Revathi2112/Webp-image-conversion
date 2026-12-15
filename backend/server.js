@@ -16,10 +16,9 @@ app.use(cors({
 }));
 app.use(express.json());
 
-// Limit upload requests to protect server memory from abuse.
 const uploadLimiter = rateLimit({
     windowMs: 60 * 1000,
-    limit: 20,
+    limit: 60,
     standardHeaders: true,
     legacyHeaders: false,
     message: {
