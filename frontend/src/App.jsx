@@ -55,11 +55,13 @@ export default function App() {
   });
   const [loading, setLoading] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
+  const [deletingAll, setDeletingAll] = useState(false);
   const [error, setError] = useState("");
   const [galleryError, setGalleryError] = useState("");
   const [viewedImage, setViewedImage] = useState(null);
 
   const fileInputRef = useRef(null);
+  const addMoreInputRef = useRef(null);
   const batchPreviewsRef = useRef([]);
 
   useEffect(() => {
@@ -194,8 +196,97 @@ export default function App() {
     setBatchItems(newBatch);
   }
 
+  // Append files to existing batch (instead of replacing)
+  function handleAddMoreFiles(fileList, inputElement = null) {
+    const chosenFiles = Array.from(fileList || []);
+    if (chosenFiles.length === 0) return;
+
+    setError("");
+
+    // If no batch exists and a single file is added, use single-file mode
+    if (batchItems.length === 0 && chosenFiles.length === 1) {
+      handleSelectedFiles(fileList, inputElement);
+      return;
+    }
+
+    // If adding a single file while a single-file preview exists, convert to batch
+    if (batchItems.length === 0 && file && chosenFiles.length === 1) {
+      const validationError = validateFileChoice(file);
+      const existingPreview = URL.createObjectURL(file);
+      batchPreviewsRef.current.push(existingPreview);
+
+      const existingItem = {
+        id: `${Date.now()}-existing-${file.name}`,
+        file,
+        previewUrl: validationError ? "" : existingPreview,
+        previewFailed: false,
+        status: validationError ? "error" : "pending",
+        error: validationError || "",
+        result: null
+      };
+
+      const newItems = chosenFiles.map((itemFile, idx) => {
+        const err = validateFileChoice(itemFile);
+        const previewUrl = err ? "" : URL.createObjectURL(itemFile);
+        if (previewUrl) batchPreviewsRef.current.push(previewUrl);
+        return {
+          id: `${Date.now()}-add-${idx}-${itemFile.name}`,
+          file: itemFile,
+          previewUrl,
+          previewFailed: false,
+          status: err ? "error" : "pending",
+          error: err || "",
+          result: null
+        };
+      });
+
+      setFile(null);
+      setLocalPreview("");
+      setBatchItems([existingItem, ...newItems]);
+      if (inputElement) inputElement.value = "";
+      return;
+    }
+
+    // Append to existing batch
+    const remainingSlots = MAX_BATCH_FILES - batchItems.length;
+    if (remainingSlots <= 0) {
+      setError(`Batch is full (${MAX_BATCH_FILES} images max). Remove some images to add more.`);
+      if (inputElement) inputElement.value = "";
+      return;
+    }
+
+    let filesToAdd = chosenFiles;
+    if (chosenFiles.length > remainingSlots) {
+      setError(`Only ${remainingSlots} more image(s) can be added (max ${MAX_BATCH_FILES} per batch).`);
+      filesToAdd = chosenFiles.slice(0, remainingSlots);
+    }
+
+    const appendedItems = filesToAdd.map((itemFile, idx) => {
+      const validationError = validateFileChoice(itemFile);
+      const previewUrl = validationError ? "" : URL.createObjectURL(itemFile);
+      if (previewUrl) batchPreviewsRef.current.push(previewUrl);
+
+      return {
+        id: `${Date.now()}-add-${idx}-${itemFile.name}`,
+        file: itemFile,
+        previewUrl,
+        previewFailed: false,
+        status: validationError ? "error" : "pending",
+        error: validationError || "",
+        result: null
+      };
+    });
+
+    setBatchItems((prev) => [...prev, ...appendedItems]);
+    if (inputElement) inputElement.value = "";
+  }
+
   function handleFileChange(event) {
     handleSelectedFiles(event.target.files, event.target);
+  }
+
+  function handleAddMoreChange(event) {
+    handleAddMoreFiles(event.target.files, event.target);
   }
 
   function handleDragOver(event) {
@@ -314,6 +405,9 @@ export default function App() {
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
+    if (addMoreInputRef.current) {
+      addMoreInputRef.current.value = "";
+    }
 
     setLoading(false);
     await loadImages(1);
@@ -373,6 +467,50 @@ export default function App() {
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
+    if (addMoreInputRef.current) {
+      addMoreInputRef.current.value = "";
+    }
+  }
+
+  // Delete All — clears batch AND deletes already-uploaded images from the server
+  async function handleDeleteAll() {
+    const doneItems = batchItems.filter((item) => item.status === "done" && item.result?._id);
+
+    if (batchItems.length === 0) return;
+
+    const confirmed = window.confirm(
+      doneItems.length > 0
+        ? `Delete all ${batchItems.length} images from the list AND remove the ${doneItems.length} already-uploaded image(s) from the server?`
+        : `Remove all ${batchItems.length} images from the list?`
+    );
+    if (!confirmed) return;
+
+    setLoading(true);
+    setError("");
+
+    // Delete uploaded images from server
+    for (const item of doneItems) {
+      try {
+        await fetch(`${API_BASE_URL}/api/images/${item.result._id}`, {
+          method: "DELETE"
+        });
+      } catch {
+        // Ignore individual delete failures; we still clear the local list
+      }
+    }
+
+    clearBatchPreviews();
+    setBatchItems([]);
+    setFile(null);
+    setLocalPreview("");
+    setUploadedImage(null);
+    setStatusMessage("");
+
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    if (addMoreInputRef.current) addMoreInputRef.current.value = "";
+
+    setLoading(false);
+    await loadImages(1);
   }
 
   function handleRemoveBatchItem(itemId) {
@@ -422,6 +560,41 @@ export default function App() {
       setGalleryError(deleteError.message || "Could not delete image.");
     } finally {
       setDeletingId(null);
+    }
+  }
+
+  // Delete All from GALLERY (Recently uploaded images)
+  async function handleDeleteAllGallery() {
+    if (pagination.totalImages === 0) return;
+
+    const confirmed = window.confirm(
+      `Delete ALL ${pagination.totalImages} uploaded image(s) from the gallery? This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setDeletingAll(true);
+    setGalleryError("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/images`, {
+        method: "DELETE"
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Could not delete all images.");
+      }
+
+      setUploadedImage(null);
+      setStatusMessage("");
+      setViewedImage(null);
+      setBatchItems((prev) => prev.filter((item) => !item.result));
+
+      await loadImages(1);
+    } catch (deleteError) {
+      setGalleryError(deleteError.message || "Could not delete all images.");
+    } finally {
+      setDeletingAll(false);
     }
   }
 
@@ -699,6 +872,24 @@ export default function App() {
                 </div>
 
                 <div className="batch-toolbar-actions">
+                  {/* Add more button (single/multiple file picker) */}
+                  <input
+                    ref={addMoreInputRef}
+                    id="add-more-images"
+                    type="file"
+                    multiple
+                    className="file-input-hidden"
+                    accept=".jpg,.jpeg,.jfif,.png,.webp,.gif,.tif,.tiff,.avif,.svg,.heic,.heif,image/*"
+                    onChange={handleAddMoreChange}
+                  />
+                  <label
+                    htmlFor="add-more-images"
+                    className="btn-ghost"
+                    style={{ cursor: loading ? "not-allowed" : "pointer", opacity: loading ? 0.6 : 1 }}
+                  >
+                    + Add more
+                  </label>
+
                   {batchPendingCount > 0 && (
                     <button
                       type="button"
@@ -805,7 +996,7 @@ export default function App() {
                         </span>
                       </div>
 
-                     <div className="batch-row-actions">
+                      <div className="batch-row-actions">
                         {item.status === "uploading" && (
                           <span className="batch-spinner" aria-label="Converting" />
                         )}
@@ -871,11 +1062,24 @@ export default function App() {
                 <span className="count-pill">{pagination.totalImages}</span>
               )}
             </div>
-            {pagination.totalPages > 1 && (
-              <span className="muted">
-                Page {pagination.page} of {pagination.totalPages}
-              </span>
-            )}
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              {pagination.totalPages > 1 && (
+                <span className="muted">
+                  Page {pagination.page} of {pagination.totalPages}
+                </span>
+              )}
+              {pagination.totalImages > 0 && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={handleDeleteAllGallery}
+                  disabled={deletingAll}
+                  style={{ color: "#b91c1c", borderColor: "#fecaca" }}
+                >
+                  {deletingAll ? "Deleting..." : "Delete all"}
+                </button>
+              )}
+            </div>
           </div>
 
           {galleryError && <p className="error" role="alert">{galleryError}</p>}
