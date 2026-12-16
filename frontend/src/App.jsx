@@ -1212,121 +1212,166 @@ export default function App() {
           )}
         </section>
 
-        {viewedImage && (
-          <div
-            className="modal-backdrop"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="modal-image-title"
+      {viewedImage && (
+  <div
+    className="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="modal-image-title"
+    onClick={() => setViewedImage(null)}
+  >
+    <div className="modal-card modal-card-wide" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-header">
+        <h2 id="modal-image-title">Converted Image Details</h2>
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="icon-btn icon-close"
+            title="Close"
+            aria-label="Close details"
             onClick={() => setViewedImage(null)}
           >
-            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-              <div className="modal-header">
-                <h2 id="modal-image-title">Converted Image Details</h2>
-                <div className="modal-actions">
-                  <button
-                    type="button"
-                    className="icon-btn icon-download"
-                    title="Download WebP"
-                    aria-label="Download image"
-                    onClick={() => handleDownload(viewedImage._id)}
-                  >
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                      <polyline points="7 10 12 15 17 10" />
-                      <line x1="12" y1="15" x2="12" y2="3" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn icon-close"
-                    title="Close"
-                    aria-label="Close details"
-                    onClick={() => setViewedImage(null)}
-                  >
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <line x1="18" y1="6" x2="6" y2="18" />
-                      <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      </div>
 
-              <div className="savings-banner">
-                <div className="size-compare">
-                  <span>{formatSize(viewedImage.originalSize)}</span>
-                  <span className="arrow" aria-hidden="true">→</span>
-                  <strong>{formatSize(viewedImage.finalSize ?? viewedImage.convertedSize)}</strong>
-                </div>
-                <span className="savings-pill">
-                  {getSavingsBadge(
-                    viewedImage.originalSize,
-                    viewedImage.finalSize ?? viewedImage.convertedSize,
-                    viewedImage.wasOptimized
-                  )}
-                </span>
-              </div>
+      {/* Savings banner — unchanged style */}
+      <div className="savings-banner">
+        <div className="size-compare">
+          <span>{formatSize(viewedImage.originalSize)}</span>
+          <span className="arrow" aria-hidden="true">→</span>
+          <strong>{formatSize(viewedImage.finalSize ?? viewedImage.convertedSize)}</strong>
+        </div>
+        <span className="savings-pill">
+          {getSavingsBadge(
+            viewedImage.originalSize,
+            viewedImage.finalSize ?? viewedImage.convertedSize,
+            viewedImage.wasOptimized
+          )}
+        </span>
+      </div>
 
-              <img
-                className="modal-image"
-                src={`${API_BASE_URL}${viewedImage.imageUrl}`}
-                alt={getConvertedFileName(viewedImage)}
-              />
+      {/* Side-by-side Original vs Converted */}
+      <div className="modal-compare">
+        {/* LEFT: Original */}
+        <div className="compare-card preview-card">
+          <div className="compare-header">
+            <div className="compare-title-group">
+              <span className="card-badge original-badge">Original</span>
+              <span className="file-meta" title={viewedImage.originalFileName}>
+                {viewedImage.originalFileName || viewedImage.fileName || "—"}
+              </span>
+            </div>
+            <span className="size-tag">{formatSize(viewedImage.originalSize)}</span>
+          </div>
 
-              <dl className="stats-grid">
-                <div>
-                  <dt>Status</dt>
-                  <dd>
-                    {viewedImage.wasOptimized
-                      ? "Converted to WebP"
-                      : "Smart Skip (Original kept)"}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Converted file</dt>
-                  <dd>{getConvertedFileName(viewedImage)}</dd>
-                </div>
-                <div>
-                  <dt>Original file</dt>
-                  <dd>{viewedImage.originalFileName || viewedImage.fileName || "—"}</dd>
-                </div>
-                <div>
-                  <dt>Format</dt>
-                  <dd>
-                    {(viewedImage.originalFormat || "—").toUpperCase()} →{" "}
-                    {viewedImage.isAnimated
-                      ? `${(viewedImage.format || "webp").toUpperCase()} (animated)`
-                      : (viewedImage.format || "webp").toUpperCase()}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Dimensions</dt>
-                  <dd>
-                    {viewedImage.width && viewedImage.height
-                      ? `${viewedImage.width} × ${viewedImage.height} px`
-                      : "—"}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Storage saved</dt>
-                  <dd>
-                    {formatSavings(
-                      viewedImage.originalSize,
-                      viewedImage.finalSize ?? viewedImage.convertedSize,
-                      viewedImage.wasOptimized
-                    )}
-                  </dd>
-                </div>
-                {viewedImage.createdAt && (
-                  <div>
-                    <dt>Uploaded on</dt>
-                    <dd>{new Date(viewedImage.createdAt).toLocaleString()}</dd>
-                  </div>
-                )}
-              </dl>
+          <div className="studio-frame modal-frame">
+            <img
+              src={`${API_BASE_URL}${viewedImage.imageUrl}`}
+              alt="Original"
+            />
+          </div>
+
+          <dl className="stats-grid">
+            <div>
+              <dt>Format</dt>
+              <dd>{(viewedImage.originalFormat || "—").toUpperCase()}</dd>
+            </div>
+            <div>
+              <dt>Dimensions</dt>
+              <dd>
+                {viewedImage.width && viewedImage.height
+                  ? `${viewedImage.width} × ${viewedImage.height} px`
+                  : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>Uploaded on</dt>
+              <dd>
+                {viewedImage.createdAt
+                  ? new Date(viewedImage.createdAt).toLocaleString()
+                  : "—"}
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        {/* RIGHT: Converted */}
+        <div className="compare-card result">
+                   <div className="compare-header">
+            <div className="compare-title-group">
+              <span className="result-check" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              </span>
+              <span className="file-meta" title={getConvertedFileName(viewedImage)}>
+                {getConvertedFileName(viewedImage)}
+              </span>
+            </div>
+            <div className="result-header-actions">
+              <span className="size-tag">
+                {formatSize(viewedImage.finalSize ?? viewedImage.convertedSize)}
+              </span>
+              <button
+                type="button"
+                className="icon-btn icon-download"
+                title="Download WebP"
+                aria-label="Download converted WebP"
+                onClick={() => handleDownload(viewedImage._id)}
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              </button>
             </div>
           </div>
-        )}
+
+          <div className="studio-frame modal-frame">
+            <img
+              src={`${API_BASE_URL}${viewedImage.imageUrl}`}
+              alt={getConvertedFileName(viewedImage)}
+            />
+          </div>
+
+          <dl className="stats-grid">
+            <div>
+              <dt>Format</dt>
+              <dd>
+                {viewedImage.isAnimated
+                  ? `${(viewedImage.format || "webp").toUpperCase()} (animated)`
+                  : (viewedImage.format || "webp").toUpperCase()}
+              </dd>
+            </div>
+            <div>
+              <dt>Dimensions</dt>
+              <dd>
+                {viewedImage.width && viewedImage.height
+                  ? `${viewedImage.width} × ${viewedImage.height} px`
+                  : "—"}
+              </dd>
+            </div>
+            <div>
+              <dt>Uploaded on</dt>
+              <dd>
+                {viewedImage.createdAt
+                  ? new Date(viewedImage.createdAt).toLocaleString()
+                  : "—"}
+              </dd>
+            </div>
+            
+          </dl>
+        </div>
+      </div>
+    </div>
+  </div>
+)}
       </main>
     </div>
   );
