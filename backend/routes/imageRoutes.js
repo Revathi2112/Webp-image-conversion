@@ -94,8 +94,14 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-        // Step 2: Format-specific safety checks.
+       // Step 2: Format-specific safety checks.
         if (metadata.format === "svg") {
+            if (process.env.RENDER && req.file.size > 2 * 1024 * 1024) {
+                return res.status(400).json({
+                    success: false,
+                    message: "SVG files over 2 MB exceed the free 512 MB server memory limit."
+                });
+            }
             const svgBuffer = await fs.readFile(req.file.path);
             if (!validateSvgSafety(svgBuffer)) {
                 return res.status(400).json({
