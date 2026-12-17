@@ -12,9 +12,12 @@ const Image = require("../models/Image");
 
 const router = express.Router();
 
+// Keep Sharp memory usage low on 512 MB cloud servers (Render free tier)
+sharp.cache(false);
+sharp.concurrency(1);
+
 const MAX_ANIMATED_FRAMES = 150;       // Max frames for animated images
 const TARGET_MAX_BYTES = 150 * 1024;   // 150 KB target output size (without changing dimensions)
-const QUALITY_FALLBACKS = [70, 62, 55, 48];
 
 // Verified native input formats supported by this Sharp/libvips build.
 const ALLOWED_FORMATS = new Set([
@@ -126,9 +129,11 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             sharpOptions.page = 0;
         }
 
-        const originalSize = req.file.size;
+     const originalSize = req.file.size;
         const isAlreadyWebp = metadata.format === "webp";
-        const encodingEffort = originalSize > 2 * 1024 * 1024 ? 2 : 3;
+        const totalPixels = (metadata.width || 0) * (metadata.height || 0);
+        const isHeavyImage = originalSize > 1024 * 1024 || totalPixels > 8_000_000;
+        const encodingEffort = isHeavyImage ? 2 : 3;
 
         // Step 4: Convert to WebP targeting <= 150 KB at 100% original dimensions (never below quality 48).
         let outputInfo;
@@ -136,7 +141,7 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             const firstPass = await sharp(req.file.path, sharpOptions)
                 .rotate()
                 .webp({
-                    quality: 78,
+                    quality: 75,
                     alphaQuality: 85,
                     effort: encodingEffort,
                     smartSubsample: true
@@ -162,10 +167,13 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 }
             }
 
-            // Gradually reduce quality (70 -> 62 -> 55 -> 48) WITHOUT changing dimensions
-            // until size reaches <= 150 KB (or smallest clean quality 48).
+            // Smart fallback without changing dimensions (max 2 fast passes so cloud servers don't time out or OOM)
             if (convertedBuffer.length > TARGET_MAX_BYTES && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
-                const qualitiesToTry = isAnimated ? [62, 50] : QUALITY_FALLBACKS;
+                const qualitiesToTry = isAnimated
+                    ? [55]
+                    : convertedBuffer.length > 350 * 1024
+                        ? [48]
+                        : [60, 48];
 
                 for (const quality of qualitiesToTry) {
                     const qPass = await sharp(req.file.path, sharpOptions)
@@ -173,7 +181,7 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                         .webp({
                             quality,
                             alphaQuality: 75,
-                            effort: encodingEffort,
+                            effort: 2,
                             smartSubsample: true
                         })
                         .toBuffer({ resolveWithObject: true });
