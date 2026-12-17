@@ -115,11 +115,12 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 message: `Animated image exceeds the maximum limit of ${MAX_ANIMATED_FRAMES} frames.`
             });
         }
-
-        // Step 3: Configure Sharp options based on format (unlimited pixels).
+// Step 3: Configure Sharp options based on format (unlimited pixels + streaming read).
+        const needsRotation = Boolean(metadata.orientation && metadata.orientation > 1);
         const sharpOptions = {
             limitInputPixels: false,
-            failOn: "none"
+            failOn: "none",
+            sequentialRead: !needsRotation && !isAnimated && metadata.format !== "svg"
         };
 
         if (isAnimated) {
@@ -129,20 +130,22 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             sharpOptions.page = 0;
         }
 
-     const originalSize = req.file.size;
+        const originalSize = req.file.size;
         const isAlreadyWebp = metadata.format === "webp";
         const totalPixels = (metadata.width || 0) * (metadata.height || 0);
-        const isHeavyImage = originalSize > 1024 * 1024 || totalPixels > 8_000_000;
-        const encodingEffort = isHeavyImage ? 2 : 3;
+        const isHeavyImage = originalSize > 1.5 * 1024 * 1024 || totalPixels > 12_000_000;
+        const encodingEffort = isHeavyImage ? 1 : 3;
 
         // Step 4: Convert to WebP targeting <= 150 KB at 100% original dimensions (never below quality 48).
         let outputInfo;
         try {
-            const firstPass = await sharp(req.file.path, sharpOptions)
-                .rotate()
+            let basePipeline = sharp(req.file.path, sharpOptions);
+            if (needsRotation) basePipeline = basePipeline.rotate();
+
+            const firstPass = await basePipeline
                 .webp({
-                    quality: 75,
-                    alphaQuality: 85,
+                    quality: isHeavyImage ? 65 : 75,
+                    alphaQuality: 80,
                     effort: encodingEffort,
                     smartSubsample: true
                 })
@@ -153,8 +156,10 @@ router.post("/upload", upload.single("image"), async (req, res) => {
 
             // For small PNG/SVG graphics (<= 500 KB), also check lossless WebP (0% quality loss)
             if ((metadata.format === "png" || metadata.format === "svg") && originalSize <= 500 * 1024) {
-                const losslessPass = await sharp(req.file.path, sharpOptions)
-                    .rotate()
+                let losslessPipeline = sharp(req.file.path, sharpOptions);
+                if (needsRotation) losslessPipeline = losslessPipeline.rotate();
+
+                const losslessPass = await losslessPipeline
                     .webp({
                         lossless: true,
                         effort: encodingEffort
@@ -167,8 +172,8 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 }
             }
 
-            // Smart fallback without changing dimensions (max 2 fast passes so cloud servers don't time out or OOM)
-            if (convertedBuffer.length > TARGET_MAX_BYTES && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
+            // For normal images (> 150 KB), run at most 1-2 fast passes; skip extra passes on heavy images to save 512MB RAM
+            if (!isHeavyImage && convertedBuffer.length > TARGET_MAX_BYTES && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
                 const qualitiesToTry = isAnimated
                     ? [55]
                     : convertedBuffer.length > 350 * 1024
@@ -176,8 +181,10 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                         : [60, 48];
 
                 for (const quality of qualitiesToTry) {
-                    const qPass = await sharp(req.file.path, sharpOptions)
-                        .rotate()
+                    let qPipeline = sharp(req.file.path, sharpOptions);
+                    if (needsRotation) qPipeline = qPipeline.rotate();
+
+                    const qPass = await qPipeline
                         .webp({
                             quality,
                             alphaQuality: 75,
