@@ -65,11 +65,40 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-        if (!req.file.size || req.file.size === 0) {
+   if (!req.file.size || req.file.size === 0) {
             return res.status(400).json({
                 success: false,
                 message: "The uploaded file is empty."
             });
+        }
+
+        // Pre-check file header on Render 512 MB free tier BEFORE Sharp parses huge SVGs/AVIFs
+        if (process.env.RENDER && req.file.size > 2 * 1024 * 1024) {
+            const handle = await fs.open(req.file.path, "r");
+            const headBuf = Buffer.alloc(1024);
+            const { bytesRead } = await handle.read(headBuf, 0, 1024, 0);
+            await handle.close();
+
+            const headText = headBuf.subarray(0, bytesRead).toString("utf8").trimStart().toLowerCase();
+            const isSvgInput =
+                path.extname(req.file.originalname || "").toLowerCase() === ".svg" ||
+                headText.includes("<svg") ||
+                headText.includes("<!doctype svg");
+
+            if (isSvgInput) {
+                return res.status(400).json({
+                    success: false,
+                    message: "SVG files over 2 MB exceed the free 512 MB server memory limit."
+                });
+            }
+
+            const isAvifInput = headBuf.subarray(4, 12).toString("ascii").startsWith("ftypavif");
+            if (req.file.size > 5 * 1024 * 1024 && isAvifInput) {
+                return res.status(400).json({
+                    success: false,
+                    message: "AVIF files over 5 MB exceed the free 512 MB server memory limit."
+                });
+            }
         }
 
         // Step 1: Inspect the actual file bytes with Sharp (unlimited pixels, ignore harmless EXIF warnings).
