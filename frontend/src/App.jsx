@@ -318,6 +318,40 @@ export default function App() {
     return () => window.removeEventListener("paste", handlePaste);
   }, [viewedImage]);
 
+ async function uploadFileRequest(targetFile) {
+    const attemptUpload = async () => {
+      const formData = new FormData();
+      formData.append("image", targetFile);
+
+      const response = await fetch(`${API_BASE_URL}/api/images/upload`, {
+        method: "POST",
+        body: formData
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Conversion failed.");
+      }
+      return data;
+    };
+
+    try {
+      return await attemptUpload();
+    } catch (err) {
+      // Auto-wake & retry once if Render free tier was asleep or briefly rebooting
+      if (err instanceof TypeError || (err.message || "").toLowerCase().includes("failed to fetch")) {
+        await fetch(`${API_BASE_URL}/api/health`).catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        try {
+          return await attemptUpload();
+        } catch {
+          throw new Error("Server was waking up or busy—please click Retry.");
+        }
+      }
+      throw err;
+    }
+  }
+
   async function handleUpload() {
     if (!file) {
       setError("Please choose an image first.");
@@ -328,21 +362,8 @@ export default function App() {
     setError("");
     setStatusMessage("");
 
-    const formData = new FormData();
-    formData.append("image", file);
-
     try {
-      const response = await fetch(`${API_BASE_URL}/api/images/upload`, {
-        method: "POST",
-        body: formData
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.message || "Upload failed.");
-      }
-
+      const data = await uploadFileRequest(file);
       setUploadedImage(data.image);
       setStatusMessage(data.message || "Processed image successfully.");
       if (fileInputRef.current) {
@@ -356,34 +377,21 @@ export default function App() {
     }
   }
 
-  async function handleBatchUpload() {
-    const pendingItems = batchItems.filter((item) => item.status === "pending");
-    if (pendingItems.length === 0) return;
+  async function runBatchQueue(itemsToProcess) {
+    if (itemsToProcess.length === 0) return;
 
     setLoading(true);
     setError("");
 
-    for (const item of pendingItems) {
+    for (const item of itemsToProcess) {
       setBatchItems((prev) =>
         prev.map((entry) =>
           entry.id === item.id ? { ...entry, status: "uploading", error: "" } : entry
         )
       );
 
-      const formData = new FormData();
-      formData.append("image", item.file);
-
       try {
-        const response = await fetch(`${API_BASE_URL}/api/images/upload`, {
-          method: "POST",
-          body: formData
-        });
-        const data = await response.json();
-
-        if (!response.ok) {
-          throw new Error(data.message || "Conversion failed.");
-        }
-
+        const data = await uploadFileRequest(item.file);
         setBatchItems((prev) =>
           prev.map((entry) =>
             entry.id === item.id
@@ -413,6 +421,15 @@ export default function App() {
     await loadImages(1);
   }
 
+  async function handleBatchUpload() {
+    const pendingItems = batchItems.filter((item) => item.status === "pending");
+    await runBatchQueue(pendingItems);
+  }
+
+  async function handleRetryFailed() {
+    const failedItems = batchItems.filter((item) => item.status === "error");
+    await runBatchQueue(failedItems);
+  }
   function handleDownload(imageId) {
     if (!imageId) return;
     const link = document.createElement("a");
@@ -642,6 +659,7 @@ export default function App() {
   }
 
   const batchPendingCount = batchItems.filter((item) => item.status === "pending").length;
+  const batchErrorCount = batchItems.filter((item) => item.status === "error").length;
   const batchDoneItems = batchItems.filter((item) => item.status === "done" && item.result);
   const batchTotalOriginal = batchDoneItems.reduce(
     (sum, item) => sum + (item.result.originalSize || 0),
@@ -890,7 +908,7 @@ export default function App() {
                     + Add more
                   </label>
 
-                  {batchPendingCount > 0 && (
+                 {batchPendingCount > 0 && (
                     <button
                       type="button"
                       className="btn-primary btn-compact"
@@ -906,6 +924,18 @@ export default function App() {
                         <>Convert all ({batchPendingCount})</>
                       )}
                     </button>
+                  )}
+
+                  {batchErrorCount > 0 && !loading && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ color: "#b91c1c", borderColor: "#fecaca" }}
+                      onClick={handleRetryFailed}
+                    >
+                      Retry failed ({batchErrorCount})
+                    </button>
+                  
                   )}
 
                   {batchDoneItems.length > 0 && (

@@ -136,11 +136,22 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         const isHeavyImage = originalSize > 1.5 * 1024 * 1024 || totalPixels > 12_000_000;
         const encodingEffort = isHeavyImage ? 1 : 3;
 
-        // Step 4: Convert to WebP targeting <= 150 KB at 100% original dimensions (never below quality 48).
+       // Step 4: Convert to WebP targeting <= 150 KB.
+        // Keep 100% original dimensions for normal images (<= 16 MP);
+        // cap extreme > 16 MP DSLR photos to 4K (3840px) so 512 MB cloud servers never OOM-crash.
         let outputInfo;
         try {
             let basePipeline = sharp(req.file.path, sharpOptions);
             if (needsRotation) basePipeline = basePipeline.rotate();
+
+            if (!isAnimated && totalPixels > 16_000_000) {
+                basePipeline = basePipeline.resize({
+                    width: 3840,
+                    height: 3840,
+                    fit: "inside",
+                    withoutEnlargement: true
+                });
+            }
 
             const firstPass = await basePipeline
                 .webp({
