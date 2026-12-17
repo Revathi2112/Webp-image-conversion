@@ -141,11 +141,28 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         const totalPixels = (metadata.width || 0) * (metadata.height || 0);
         const isHeavyImage = originalSize > 1.5 * 1024 * 1024 || totalPixels > 12_000_000;
         const encodingEffort = isHeavyImage ? 1 : 3;
+const detectedFormat =
+            metadata.format === "heif" && metadata.compression === "av1"
+                ? "avif"
+                : metadata.format === "heif"
+                    ? "heic"
+                    : metadata.format;
 
-       // Step 4: Convert to WebP targeting <= 150 KB.
-        // Keep 100% original dimensions for normal images (<= 16 MP);
-        // cap extreme > 16 MP DSLR photos to 4K (3840px) so 512 MB cloud servers never OOM-crash.
+        const finalFormat = "webp";
+        const fileExtension = ".webp";
+
+        const uploadDirectory = path.join(__dirname, "../uploads/images");
+        await fs.mkdir(uploadDirectory, { recursive: true });
+
+        const fileName = `${crypto.randomUUID()}${fileExtension}`;
+        outputPath = path.join(uploadDirectory, fileName);
+
+        // Step 4 & 5: Convert to WebP.
+        // Heavy files (>1.5MB or >12MP) stream directly to disk (.toFile) to avoid V8 RAM spikes.
         let outputInfo;
+        let wasOptimized = true;
+        let finalSize;
+
         try {
             let basePipeline = sharp(req.file.path, sharpOptions);
             if (needsRotation) basePipeline = basePipeline.rotate();
@@ -159,70 +176,106 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 });
             }
 
-            const firstPass = await basePipeline
-                .webp({
-                    quality: isHeavyImage ? 65 : 75,
-                    alphaQuality: 80,
-                    effort: encodingEffort,
-                    smartSubsample: true
-                })
-                .toBuffer({ resolveWithObject: true });
-
-            convertedBuffer = firstPass.data;
-            outputInfo = firstPass.info;
-
-            // For small PNG/SVG graphics (<= 500 KB), also check lossless WebP (0% quality loss)
-            if ((metadata.format === "png" || metadata.format === "svg") && originalSize <= 500 * 1024) {
-                let losslessPipeline = sharp(req.file.path, sharpOptions);
-                if (needsRotation) losslessPipeline = losslessPipeline.rotate();
-
-                const losslessPass = await losslessPipeline
+            if (isHeavyImage && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
+                outputInfo = await basePipeline
                     .webp({
-                        lossless: true,
-                        effort: encodingEffort
+                        quality: 65,
+                        alphaQuality: 80,
+                        effort: encodingEffort,
+                        smartSubsample: true
+                    })
+                    .toFile(outputPath);
+
+                finalSize = outputInfo.size;
+                wasOptimized = true;
+            } else {
+                let firstPass = await basePipeline
+                    .webp({
+                        quality: 75,
+                        alphaQuality: 80,
+                        effort: encodingEffort,
+                        smartSubsample: true
                     })
                     .toBuffer({ resolveWithObject: true });
 
-                if (losslessPass.data.length < convertedBuffer.length) {
-                    convertedBuffer = losslessPass.data;
-                    outputInfo = losslessPass.info;
-                }
-            }
+                convertedBuffer = firstPass.data;
+                outputInfo = firstPass.info;
+                firstPass = null;
 
-            // For normal images (> 150 KB), run at most 1-2 fast passes; skip extra passes on heavy images to save 512MB RAM
-            if (!isHeavyImage && convertedBuffer.length > TARGET_MAX_BYTES && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
-                const qualitiesToTry = isAnimated
-                    ? [55]
-                    : convertedBuffer.length > 350 * 1024
-                        ? [48]
-                        : [60, 48];
+                // For small PNG/SVG graphics (<= 500 KB), also check lossless WebP (0% quality loss)
+                if ((metadata.format === "png" || metadata.format === "svg") && originalSize <= 500 * 1024) {
+                    let losslessPipeline = sharp(req.file.path, sharpOptions);
+                    if (needsRotation) losslessPipeline = losslessPipeline.rotate();
 
-                for (const quality of qualitiesToTry) {
-                    let qPipeline = sharp(req.file.path, sharpOptions);
-                    if (needsRotation) qPipeline = qPipeline.rotate();
-
-                    const qPass = await qPipeline
+                    let losslessPass = await losslessPipeline
                         .webp({
-                            quality,
-                            alphaQuality: 75,
-                            effort: 2,
-                            smartSubsample: true
+                            lossless: true,
+                            effort: encodingEffort
                         })
                         .toBuffer({ resolveWithObject: true });
 
-                    if (qPass.data.length < convertedBuffer.length) {
-                        convertedBuffer = null;
-                        convertedBuffer = qPass.data;
-                        outputInfo = qPass.info;
+                    if (losslessPass.data.length < convertedBuffer.length) {
+                        convertedBuffer = losslessPass.data;
+                        outputInfo = losslessPass.info;
                     }
+                    losslessPass = null;
+                }
 
-                    if (convertedBuffer.length <= TARGET_MAX_BYTES) {
-                        break;
+                // For normal images (> 150 KB), run at most 1-2 fast passes
+                if (!isHeavyImage && convertedBuffer.length > TARGET_MAX_BYTES && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
+                    const qualitiesToTry = isAnimated
+                        ? [55]
+                        : convertedBuffer.length > 350 * 1024
+                            ? [48]
+                            : [60, 48];
+
+                    for (const quality of qualitiesToTry) {
+                        let qPipeline = sharp(req.file.path, sharpOptions);
+                        if (needsRotation) qPipeline = qPipeline.rotate();
+
+                        let qPass = await qPipeline
+                            .webp({
+                                quality,
+                                alphaQuality: 75,
+                                effort: 2,
+                                smartSubsample: true
+                            })
+                            .toBuffer({ resolveWithObject: true });
+
+                        if (qPass.data.length < convertedBuffer.length) {
+                            convertedBuffer = null;
+                            convertedBuffer = qPass.data;
+                            outputInfo = qPass.info;
+                        }
+                        qPass = null;
+
+                        if (convertedBuffer.length <= TARGET_MAX_BYTES) {
+                            break;
+                        }
                     }
                 }
+
+                const convertedWebpSize = convertedBuffer.length;
+                wasOptimized =
+                    !isAlreadyWebp ||
+                    originalSize > TARGET_MAX_BYTES ||
+                    convertedWebpSize < originalSize;
+
+                if (wasOptimized) {
+                    await fs.writeFile(outputPath, convertedBuffer);
+                    finalSize = convertedWebpSize;
+                } else {
+                    await fs.copyFile(req.file.path, outputPath);
+                    finalSize = originalSize;
+                }
+
+                convertedBuffer = null;
             }
         } catch (convertError) {
             console.error("Sharp conversion error:", convertError.message);
+            if (outputPath) {
+                await fs.unlink(outputPath).catch(() => {});
+            }
             const details = (convertError.message || "").toLowerCase();
             if (
                 metadata.format === "heif" &&
@@ -239,41 +292,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 message: "Image could not be decoded or converted. The file may be corrupted or use an unsupported codec."
             });
         }
-
-        // Step 5: Smart Skip only if original WebP was already <= 150 KB and smaller than re-encode.
-        const convertedWebpSize = convertedBuffer.length;
-        const wasOptimized =
-            !isAlreadyWebp ||
-            originalSize > TARGET_MAX_BYTES ||
-            convertedWebpSize < originalSize;
-
-        const detectedFormat =
-            metadata.format === "heif" && metadata.compression === "av1"
-                ? "avif"
-                : metadata.format === "heif"
-                    ? "heic"
-                    : metadata.format;
-
-        const finalFormat = "webp";
-        const fileExtension = ".webp";
-
-        // Step 6: Save the winning image to disk using a safe UUID filename.
-        const uploadDirectory = path.join(__dirname, "../uploads/images");
-        await fs.mkdir(uploadDirectory, { recursive: true });
-
-        const fileName = `${crypto.randomUUID()}${fileExtension}`;
-        outputPath = path.join(uploadDirectory, fileName);
-
-        let finalSize;
-        if (wasOptimized) {
-            await fs.writeFile(outputPath, convertedBuffer);
-            finalSize = convertedWebpSize;
-        } else {
-            await fs.copyFile(req.file.path, outputPath);
-            finalSize = originalSize;
-        }
-
-        convertedBuffer = null;
 
         const originalFileName = path
             .basename(req.file.originalname || "uploaded-image")

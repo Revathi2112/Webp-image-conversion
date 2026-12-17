@@ -399,7 +399,7 @@ export default function App() {
               : entry
           )
         );
-      } catch (uploadError) {
+     } catch (uploadError) {
         setBatchItems((prev) =>
           prev.map((entry) =>
             entry.id === item.id
@@ -408,6 +408,9 @@ export default function App() {
           )
         );
       }
+
+      // Give Render 512MB free server 1s between images to free memory before the next image
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
 
     if (fileInputRef.current) {
