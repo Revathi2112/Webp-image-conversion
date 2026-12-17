@@ -111,6 +111,14 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             }
         }
 
+
+        if (metadata.format === "heif" && process.env.RENDER && req.file.size > 5 * 1024 * 1024) {
+            return res.status(400).json({
+                success: false,
+                message: "AVIF files over 5 MB exceed the free 512 MB server memory limit."
+            });
+        }
+
         const isAnimated =
             (metadata.format === "gif" || metadata.format === "webp") &&
             (metadata.pages || 1) > 1;
