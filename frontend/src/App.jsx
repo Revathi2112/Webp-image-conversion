@@ -1151,6 +1151,12 @@ export default function App() {
                 {batchItems.map((item) => {
                   const resImg = item.result;
                   const finalBytes = resImg ? (resImg.finalSize ?? resImg.convertedSize) : null;
+                  const pctValue =
+                    item.status === "done"
+                      ? 100
+                      : item.status === "uploading"
+                        ? item.progress ?? 10
+                        : 0;
 
                   return (
                     <div key={item.id} className={`batch-row status-${item.status}`}>
@@ -1199,31 +1205,33 @@ export default function App() {
                         </span>
                       </div>
 
-                      {/* Thin progress bar below size/savings and above action icons */}
-                      <div
-                        className={`batch-progress-track status-${item.status}`}
-                        role="progressbar"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={item.progress ?? (item.status === "done" ? 100 : 0)}
-                        aria-label={`Conversion progress for ${item.file.name}`}
-                      >
+                      {/* Thin progress bar + % below size/savings and above action icons */}
+                      <div className="batch-progress-row">
                         <div
-                          className={`batch-progress-fill ${
-                            item.status === "uploading" && (item.progress ?? 0) >= 85
-                              ? "is-processing"
-                              : ""
-                          }`}
-                          style={{
-                            width: `${
-                              item.status === "done" || item.status === "error"
-                                ? 100
-                                : item.status === "uploading"
-                                  ? item.progress ?? 10
-                                  : 0
-                            }%`
-                          }}
-                        />
+                          className={`batch-progress-track status-${item.status}`}
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={pctValue}
+                          aria-label={`Conversion progress for ${item.file.name}`}
+                        >
+                          <div
+                            className={`batch-progress-fill ${
+                              item.status === "uploading" && (item.progress ?? 0) >= 85
+                                ? "is-processing"
+                                : ""
+                            }`}
+                            style={{
+                              width: `${item.status === "error" ? 100 : pctValue}%`
+                            }}
+                          />
+                        </div>
+                        <span
+                          className={`batch-progress-pct status-${item.status}`}
+                          title={item.status === "error" ? item.error : undefined}
+                        >
+                          {item.status === "error" ? "Err" : `${pctValue}%`}
+                        </span>
                       </div>
 
                       <div className="batch-row-actions">

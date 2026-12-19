@@ -509,6 +509,7 @@ h2 {
 .btn-ghost:hover:not(:disabled) {
   background: #f1f5f9;
 }
+
 .batch-list {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -607,6 +608,83 @@ h2 {
   font-weight: 600;
 }
 
+/* Thin per-image progress line + % between info & action icons */
+.batch-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+.batch-progress-track {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.batch-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0f766e 0%, #0e7490 100%);
+  transition: width 0.25s ease, background-color 0.2s ease;
+}
+
+.batch-progress-fill.is-processing {
+  background: linear-gradient(
+    90deg,
+    #0f766e 0%,
+    #14b8a6 50%,
+    #0e7490 100%
+  );
+  background-size: 200% 100%;
+  animation: progress-shimmer 1.1s linear infinite;
+}
+
+.batch-progress-track.status-done .batch-progress-fill {
+  background: #16a34a;
+}
+
+.batch-progress-track.status-error .batch-progress-fill {
+  background: #dc2626;
+}
+
+.batch-progress-pct {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: #64748b;
+  flex-shrink: 0;
+  min-width: 28px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.batch-progress-pct.status-uploading {
+  color: #0f766e;
+}
+
+.batch-progress-pct.status-done {
+  color: #16a34a;
+}
+
+.batch-progress-pct.status-error {
+  color: #dc2626;
+}
+
+@keyframes progress-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
 /* Clean, flat action icons inside batch cards */
 .batch-row-actions {
   display: flex;
@@ -673,51 +751,6 @@ h2 {
   }
 }
 
-/* Thin per-image progress line between info & action icons */
-.batch-progress-track {
-  width: 100%;
-  height: 4px;
-  border-radius: 999px;
-  background: #e2e8f0;
-  overflow: hidden;
-  margin-top: 2px;
-}
-
-.batch-progress-fill {
-  height: 100%;
-  width: 0%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #0f766e 0%, #0e7490 100%);
-  transition: width 0.25s ease, background-color 0.2s ease;
-}
-
-.batch-progress-fill.is-processing {
-  background: linear-gradient(
-    90deg,
-    #0f766e 0%,
-    #14b8a6 50%,
-    #0e7490 100%
-  );
-  background-size: 200% 100%;
-  animation: progress-shimmer 1.1s linear infinite;
-}
-
-.batch-progress-track.status-done .batch-progress-fill {
-  background: #16a34a;
-}
-
-.batch-progress-track.status-error .batch-progress-fill {
-  background: #dc2626;
-}
-
-@keyframes progress-shimmer {
-  0% {
-    background-position: 200% 0;
-  }
-  100% {
-    background-position: -200% 0;
-  }
-}
 /* Gallery Section */
 .gallery-header {
   display: flex;
@@ -1101,13 +1134,6 @@ h2 {
   width: min(760px, 100%);
 }
 
-.modal-compare {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-  margin-top: 6px;
-}
-
 .modal-frame {
   min-height: 150px;
   margin-bottom: 8px;
@@ -1116,27 +1142,6 @@ h2 {
 .modal-frame img {
   max-height: 150px;
 }
-
-.modal-compare .compare-card {
-  padding: 10px;
-}
-
-.modal-compare .compare-header {
-  margin-bottom: 8px;
-}
-
-@media (max-width: 640px) {
-  .modal-compare {
-    grid-template-columns: 1fr;
-  }
-}
-
-
-
-
-
-
-
 
 /* === Modal compare: prevent horizontal overflow & truncate long names === */
 .modal-compare {
