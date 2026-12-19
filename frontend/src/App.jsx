@@ -182,12 +182,13 @@ export default function App() {
       const previewUrl = validationError ? "" : URL.createObjectURL(itemFile);
       if (previewUrl) batchPreviewsRef.current.push(previewUrl);
 
-      return {
+     return {
         id: `${Date.now()}-${idx}-${itemFile.name}`,
         file: itemFile,
         previewUrl,
         previewFailed: false,
         status: validationError ? "error" : "pending", // pending | uploading | done | error
+        progress: validationError ? 100 : 0,
         error: validationError || "",
         result: null
       };
@@ -318,28 +319,56 @@ export default function App() {
     return () => window.removeEventListener("paste", handlePaste);
   }, [viewedImage]);
 
- async function uploadFileRequest(targetFile) {
-    const attemptUpload = async () => {
-      const formData = new FormData();
-      formData.append("image", targetFile);
+ async function uploadFileRequest(targetFile, onProgress) {
+    const attemptUpload = () =>
+      new Promise((resolve, reject) => {
+        const formData = new FormData();
+        formData.append("image", targetFile);
 
-      const response = await fetch(`${API_BASE_URL}/api/images/upload`, {
-        method: "POST",
-        body: formData
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", `${API_BASE_URL}/api/images/upload`);
+
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && onProgress) {
+            // 0% -> 80% = file upload to server
+            const percent = Math.max(5, Math.min(80, Math.round((event.loaded / event.total) * 80)));
+            onProgress(percent);
+          }
+        };
+
+        xhr.upload.onload = () => {
+          // 88% = upload done, backend Sharp is converting to WebP
+          onProgress?.(88);
+        };
+
+        xhr.onload = () => {
+          let data = {};
+          try {
+            data = JSON.parse(xhr.responseText || "{}");
+          } catch {
+            data = {};
+          }
+
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(data);
+          } else {
+            reject(new Error(data.message || "Conversion failed."));
+          }
+        };
+
+        xhr.onerror = () => {
+          reject(new TypeError("Failed to fetch"));
+        };
+
+        xhr.send(formData);
       });
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.message || "Conversion failed.");
-      }
-      return data;
-    };
 
     try {
       return await attemptUpload();
     } catch (err) {
       // Auto-wake & retry once if Render free tier was asleep or briefly rebooting
       if (err instanceof TypeError || (err.message || "").toLowerCase().includes("failed to fetch")) {
+        onProgress?.(10);
         await fetch(`${API_BASE_URL}/api/health`).catch(() => {});
         await new Promise((resolve) => setTimeout(resolve, 3000));
         try {
@@ -386,24 +415,31 @@ export default function App() {
     for (const item of itemsToProcess) {
       setBatchItems((prev) =>
         prev.map((entry) =>
-          entry.id === item.id ? { ...entry, status: "uploading", error: "" } : entry
+          entry.id === item.id ? { ...entry, status: "uploading", progress: 5, error: "" } : entry
         )
       );
 
       try {
-        const data = await uploadFileRequest(item.file);
+        const data = await uploadFileRequest(item.file, (percent) => {
+          setBatchItems((prev) =>
+            prev.map((entry) =>
+              entry.id === item.id ? { ...entry, progress: percent } : entry
+            )
+          );
+        });
+
         setBatchItems((prev) =>
           prev.map((entry) =>
             entry.id === item.id
-              ? { ...entry, status: "done", result: data.image }
+              ? { ...entry, status: "done", progress: 100, result: data.image }
               : entry
           )
         );
-     } catch (uploadError) {
+      } catch (uploadError) {
         setBatchItems((prev) =>
           prev.map((entry) =>
             entry.id === item.id
-              ? { ...entry, status: "error", error: uploadError.message || "Failed." }
+              ? { ...entry, status: "error", progress: 100, error: uploadError.message || "Failed." }
               : entry
           )
         );
@@ -738,7 +774,7 @@ export default function App() {
                   ? "Click or drop to select a different batch"
                   : file
                     ? `${formatSize(file.size)} · Click, drop, or press Ctrl+V to replace`
-                    : "Supports JPG, PNG, WebP, GIF, TIFF, AVIF, SVG · Up to 20 images at once"}
+                    : " Supports JPG, PNG, WebP, GIF, TIFF, AVIF, SVG · Max 10 MB per file (GIF/AVIF 5 MB, SVG 2 MB) · Up to 20 images" }
               </span>
             </span>
             <span className="dropzone-cta">
@@ -1027,6 +1063,32 @@ export default function App() {
                             <span className="batch-error-text">{item.error}</span>
                           )}
                         </span>
+                      </div>
+
+                      <div
+                        className={`batch-progress-track status-${item.status}`}
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={item.progress ?? (item.status === "done" ? 100 : 0)}
+                        aria-label={`Conversion progress for ${item.file.name}`}
+                      >
+                        <div
+                          className={`batch-progress-fill ${
+                            item.status === "uploading" && (item.progress ?? 0) >= 85
+                              ? "is-processing"
+                              : ""
+                          }`}
+                          style={{
+                            width: `${
+                              item.status === "done" || item.status === "error"
+                                ? 100
+                                : item.status === "uploading"
+                                  ? item.progress ?? 10
+                                  : 0
+                            }%`
+                          }}
+                        />
                       </div>
 
                       <div className="batch-row-actions">
