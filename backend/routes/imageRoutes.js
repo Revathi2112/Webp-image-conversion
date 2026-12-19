@@ -16,8 +16,9 @@ const router = express.Router();
 sharp.cache(false);
 sharp.concurrency(1);
 
-const MAX_ANIMATED_FRAMES = 150;       // Max frames for animated images
-const TARGET_MAX_BYTES = 150 * 1024;   // 150 KB target output size (without hurting quality)
+const MAX_ANIMATED_FRAMES = 150;            // Max frames for animated images
+const TARGET_MAX_BYTES = 150 * 1024;        // 150 KB target output size
+const MAX_MONGO_DOC_BYTES = 15 * 1024 * 1024; // MongoDB BSON single-doc limit is 16 MB
 
 // Verified native input formats supported by this Sharp/libvips build.
 const ALLOWED_FORMATS = new Set([
@@ -55,7 +56,7 @@ function validateSvgSafety(buffer) {
 }
 
 router.post("/upload", upload.single("image"), async (req, res) => {
-    let outputPath = null;
+    let tempOutputPath = null;
     let convertedBuffer = null;
 
     try {
@@ -114,7 +115,7 @@ router.post("/upload", upload.single("image"), async (req, res) => {
 
         const pixelLimit = process.env.RENDER ? 60_000_000 : false;
 
-        // Step 1: Inspect the actual file bytes with Sharp (ignore harmless EXIF warnings).
+        // Step 1: Inspect the actual file bytes with Sharp
         let metadata;
         try {
             metadata = await sharp(req.file.path, {
@@ -136,11 +137,11 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-        // Step 2: Format-specific safety checks.
+        // Step 2: Format-specific safety checks
         if (metadata.format === "svg") {
             let svgBuffer = await fs.readFile(req.file.path);
             const isSafeSvg = validateSvgSafety(svgBuffer);
-            svgBuffer = null; // Free RAM immediately before Sharp rasterizes
+            svgBuffer = null;
             if (!isSafeSvg) {
                 return res.status(400).json({
                     success: false,
@@ -172,7 +173,7 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-        // Step 3: Configure Sharp options based on format (streaming read + safe pixel cap).
+        // Step 3: Configure Sharp options
         const needsRotation = Boolean(metadata.orientation && metadata.orientation > 1);
         const sharpOptions = {
             limitInputPixels: pixelLimit,
@@ -183,7 +184,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         if (isAnimated) {
             sharpOptions.animated = true;
         } else if (metadata.format === "tiff") {
-            // Only convert the first page of multi-page TIFF files.
             sharpOptions.page = 0;
         }
 
@@ -217,17 +217,14 @@ router.post("/upload", upload.single("image"), async (req, res) => {
 
         const finalFormat = "webp";
         const fileExtension = ".webp";
-
-        const uploadDirectory = path.join(__dirname, "../uploads/images");
-        await fs.mkdir(uploadDirectory, { recursive: true });
-
         const fileName = `${crypto.randomUUID()}${fileExtension}`;
-        outputPath = path.join(uploadDirectory, fileName);
+        tempOutputPath = path.join(os.tmpdir(), fileName);
 
-        // Step 4 & 5: Convert to WebP (Preserve crisp quality, ensure smaller than original).
+        // Step 4 & 5: Convert to WebP
         let outputInfo;
         let wasOptimized = true;
         let finalSize;
+        let finalBuffer;
 
         try {
             let basePipeline = sharp(req.file.path, sharpOptions);
@@ -250,11 +247,10 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                         effort: encodingEffort,
                         smartSubsample: true
                     })
-                    .toFile(outputPath);
+                    .toFile(tempOutputPath);
 
                 finalSize = outputInfo.size;
 
-                // Ensure output is smaller than original without damaging quality
                 if (finalSize >= effectiveOriginalSize && !isAnimated) {
                     let retryPipeline = sharp(req.file.path, sharpOptions);
                     if (needsRotation) retryPipeline = retryPipeline.rotate();
@@ -273,14 +269,14 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                             effort: 2,
                             smartSubsample: true
                         })
-                        .toFile(outputPath);
+                        .toFile(tempOutputPath);
                     finalSize = retryInfo.size;
                     outputInfo = retryInfo;
                 }
 
                 wasOptimized = true;
+                finalBuffer = await fs.readFile(tempOutputPath);
             } else {
-                // High-quality first pass (0 visible quality loss)
                 let firstPass = await basePipeline
                     .webp({
                         quality: 80,
@@ -294,7 +290,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 outputInfo = firstPass.info;
                 firstPass = null;
 
-                // For small PNG/SVG graphics (<= 500 KB), also check lossless WebP (0% quality loss)
                 if ((metadata.format === "png" || metadata.format === "svg") && originalSize <= 500 * 1024) {
                     let losslessPipeline = sharp(req.file.path, sharpOptions);
                     if (needsRotation) losslessPipeline = losslessPipeline.rotate();
@@ -314,7 +309,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                     losslessPass = null;
                 }
 
-                // Gentle quality step-down (floor = 72) so quality is NEVER damaged
                 const needsSmaller =
                     convertedBuffer.length > TARGET_MAX_BYTES ||
                     convertedBuffer.length >= effectiveOriginalSize;
@@ -357,10 +351,10 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                     convertedWebpSize < effectiveOriginalSize;
 
                 if (wasOptimized) {
-                    await fs.writeFile(outputPath, convertedBuffer);
+                    finalBuffer = convertedBuffer;
                     finalSize = convertedWebpSize;
                 } else {
-                    await fs.copyFile(req.file.path, outputPath);
+                    finalBuffer = await fs.readFile(req.file.path);
                     finalSize = originalSize;
                 }
 
@@ -368,9 +362,6 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             }
         } catch (convertError) {
             console.error("Sharp conversion error:", convertError.message);
-            if (outputPath) {
-                await fs.unlink(outputPath).catch(() => {});
-            }
             const details = (convertError.message || "").toLowerCase();
             if (
                 metadata.format === "heif" &&
@@ -385,6 +376,13 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             return res.status(400).json({
                 success: false,
                 message: "Image could not be decoded or converted. The file may be corrupted or use an unsupported codec."
+            });
+        }
+
+        if (!finalBuffer || finalBuffer.length > MAX_MONGO_DOC_BYTES) {
+            return res.status(400).json({
+                success: false,
+                message: "Converted image exceeds the 15 MB MongoDB storage limit per image."
             });
         }
 
@@ -405,12 +403,16 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 ? (metadata.pageHeight || metadata.height)
                 : metadata.height);
 
-        // Step 7: Save metadata in MongoDB.
-        const savedImage = await Image.create({
+        // Step 7: Save BOTH metadata AND image binary data permanently in MongoDB Atlas!
+        const imageId = new mongoose.Types.ObjectId();
+        const savedDoc = await Image.create({
+            _id: imageId,
             originalFileName,
             fileName,
-            imageUrl: `/uploads/images/${fileName}`,
+            imageUrl: `/api/images/${imageId}/file`,
             format: finalFormat,
+            mimeType: "image/webp",
+            imageData: finalBuffer,
             width: finalWidth,
             height: finalHeight,
             originalFormat: effectiveOriginalFormat,
@@ -421,18 +423,20 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             isAnimated
         });
 
+        finalBuffer = null;
+
+        // Return clean JSON without the binary imageData buffer
+        const imageResponse = savedDoc.toObject();
+        delete imageResponse.imageData;
+
         return res.status(201).json({
             success: true,
             message: wasOptimized
                 ? "Image converted to WebP and saved successfully."
                 : "Original WebP kept (already optimal; re-encoding was not smaller).",
-            image: savedImage
+            image: imageResponse
         });
     } catch (error) {
-        if (outputPath) {
-            await fs.unlink(outputPath).catch(() => {});
-        }
-
         console.error("Image upload/conversion error:", error);
         return res.status(500).json({
             success: false,
@@ -440,13 +444,16 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         });
     } finally {
         convertedBuffer = null;
+        if (tempOutputPath) {
+            await fs.unlink(tempOutputPath).catch(() => {});
+        }
         if (req.file?.path) {
             await fs.unlink(req.file.path).catch(() => {});
         }
     }
 });
 
-// GET /api/images?page=1&limit=5 (Paginated list)
+// GET /api/images?page=1&limit=5 (Paginated list - imageData is excluded automatically)
 router.get("/", async (req, res) => {
     try {
         const parsedPage = Number.parseInt(req.query.page, 10);
@@ -487,7 +494,46 @@ router.get("/", async (req, res) => {
     }
 });
 
-// GET /api/images/:id/download (Forces browser download with clean WebP filename)
+// GET /api/images/:id/file (Serves the WebP image directly from MongoDB Atlas)
+router.get("/:id/file", async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid image ID." });
+        }
+
+        const image = await Image.findById(id).select("+imageData mimeType fileName");
+        if (!image) {
+            return res.status(404).json({ success: false, message: "Image not found." });
+        }
+
+        if (image.imageData && image.imageData.length > 0) {
+            res.setHeader("Content-Type", image.mimeType || "image/webp");
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            res.setHeader("X-Content-Type-Options", "nosniff");
+            return res.send(image.imageData);
+        }
+
+        // Legacy fallback if an older image exists on disk
+        const safeStoredName = path.basename(image.fileName);
+        const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
+        try {
+            await fs.access(filePath);
+            res.setHeader("X-Content-Type-Options", "nosniff");
+            return res.sendFile(filePath);
+        } catch {
+            return res.status(404).json({
+                success: false,
+                message: "Image file is no longer available."
+            });
+        }
+    } catch (error) {
+        console.error("Image serve error:", error);
+        return res.status(500).json({ success: false, message: "Could not load image." });
+    }
+});
+
+// GET /api/images/:id/download (Forces browser download directly from MongoDB Atlas)
 router.get("/:id/download", async (req, res) => {
     try {
         const { id } = req.params;
@@ -498,23 +544,11 @@ router.get("/:id/download", async (req, res) => {
             });
         }
 
-        const image = await Image.findById(id);
+        const image = await Image.findById(id).select("+imageData originalFileName fileName format mimeType");
         if (!image) {
             return res.status(404).json({
                 success: false,
                 message: "Image not found."
-            });
-        }
-
-        const safeStoredName = path.basename(image.fileName);
-        const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
-
-        try {
-            await fs.access(filePath);
-        } catch {
-            return res.status(404).json({
-                success: false,
-                message: "Image file is missing on the server."
             });
         }
 
@@ -524,7 +558,25 @@ router.get("/:id/download", async (req, res) => {
             .replace(/[^a-zA-Z0-9._-]/g, "_");
         const downloadName = `${baseName || "converted-image"}.${image.format || "webp"}`;
 
-        return res.download(filePath, downloadName);
+        if (image.imageData && image.imageData.length > 0) {
+            res.setHeader("Content-Type", image.mimeType || "image/webp");
+            res.setHeader("Content-Disposition", `attachment; filename="${downloadName}"`);
+            res.setHeader("X-Content-Type-Options", "nosniff");
+            return res.send(image.imageData);
+        }
+
+        // Legacy disk fallback
+        const safeStoredName = path.basename(image.fileName);
+        const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
+        try {
+            await fs.access(filePath);
+            return res.download(filePath, downloadName);
+        } catch {
+            return res.status(404).json({
+                success: false,
+                message: "Image file is missing on the server."
+            });
+        }
     } catch (error) {
         console.error("Image download error:", error);
         return res.status(500).json({
@@ -534,7 +586,7 @@ router.get("/:id/download", async (req, res) => {
     }
 });
 
-// POST /api/images/download-zip (Downloads multiple converted images as a single ZIP)
+// POST /api/images/download-zip (Downloads multiple converted images as a single ZIP from MongoDB Atlas)
 router.post("/download-zip", async (req, res) => {
     try {
         const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
@@ -547,7 +599,7 @@ router.post("/download-zip", async (req, res) => {
             });
         }
 
-        const images = await Image.find({ _id: { $in: validIds } });
+        const images = await Image.find({ _id: { $in: validIds } }).select("+imageData originalFileName fileName format");
         if (images.length === 0) {
             return res.status(404).json({
                 success: false,
@@ -560,14 +612,16 @@ router.post("/download-zip", async (req, res) => {
         let addedCount = 0;
 
         for (const image of images) {
-            const safeStoredName = path.basename(image.fileName);
-            const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
+            let fileBuffer = image.imageData;
 
-            let fileBuffer;
-            try {
-                fileBuffer = await fs.readFile(filePath);
-            } catch {
-                continue;
+            if (!fileBuffer || fileBuffer.length === 0) {
+                const safeStoredName = path.basename(image.fileName);
+                const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
+                try {
+                    fileBuffer = await fs.readFile(filePath);
+                } catch {
+                    continue;
+                }
             }
 
             const baseName = path
@@ -587,7 +641,7 @@ router.post("/download-zip", async (req, res) => {
         if (addedCount === 0) {
             return res.status(404).json({
                 success: false,
-                message: "Image files are no longer available on the server."
+                message: "Image files are no longer available."
             });
         }
 
@@ -609,8 +663,7 @@ router.post("/download-zip", async (req, res) => {
     }
 });
 
-// DELETE /api/images (Deletes ALL images — files from disk + records from MongoDB)
-// NOTE: This route MUST come before "/:id" so it matches correctly.
+// DELETE /api/images (Deletes ALL images from MongoDB Atlas + any legacy disk files)
 router.delete("/", async (req, res) => {
     try {
         const allImages = await Image.find();
@@ -624,19 +677,10 @@ router.delete("/", async (req, res) => {
         }
 
         const uploadDirectory = path.join(__dirname, "../uploads/images");
-        let deletedFiles = 0;
-
         for (const image of allImages) {
             const safeStoredName = path.basename(image.fileName);
             const filePath = path.join(uploadDirectory, safeStoredName);
-            try {
-                await fs.unlink(filePath);
-                deletedFiles += 1;
-            } catch (unlinkError) {
-                if (unlinkError.code !== "ENOENT") {
-                    console.error("Failed to delete file:", filePath, unlinkError.message);
-                }
-            }
+            await fs.unlink(filePath).catch(() => {});
         }
 
         const result = await Image.deleteMany({});
@@ -644,8 +688,7 @@ router.delete("/", async (req, res) => {
         return res.json({
             success: true,
             message: `Deleted ${result.deletedCount} image(s) successfully.`,
-            deletedCount: result.deletedCount,
-            deletedFiles
+            deletedCount: result.deletedCount
         });
     } catch (error) {
         console.error("Delete all images error:", error);
@@ -656,7 +699,7 @@ router.delete("/", async (req, res) => {
     }
 });
 
-// DELETE /api/images/:id (Removes file from disk and record from MongoDB)
+// DELETE /api/images/:id (Removes record + imageData from MongoDB Atlas)
 router.delete("/:id", async (req, res) => {
     try {
         const { id } = req.params;
@@ -677,14 +720,7 @@ router.delete("/:id", async (req, res) => {
 
         const safeStoredName = path.basename(image.fileName);
         const filePath = path.join(__dirname, "../uploads/images", safeStoredName);
-
-        try {
-            await fs.unlink(filePath);
-        } catch (unlinkError) {
-            if (unlinkError.code !== "ENOENT") {
-                throw unlinkError;
-            }
-        }
+        await fs.unlink(filePath).catch(() => {});
 
         await Image.findByIdAndDelete(id);
 

@@ -6,6 +6,9 @@ const imageSchema = new mongoose.Schema(
         fileName: { type: String, required: true, unique: true },
         imageUrl: { type: String, required: true },
         format: { type: String, required: true },
+        mimeType: { type: String, default: "image/webp" },
+        // Stored permanently in MongoDB Atlas; excluded from normal list queries for speed
+        imageData: { type: Buffer, select: false },
         width: Number,
         height: Number,
         originalFormat: String,
