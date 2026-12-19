@@ -115,7 +115,7 @@ export default function App() {
     return ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
   }
 
-  function validateFileChoice(chosenFile) {
+  function validateFileChoice(chosenFile, isBatch = false) {
     if (!chosenFile) return "No file selected.";
     if (chosenFile.size === 0) return "The selected file is empty.";
 
@@ -123,6 +123,20 @@ export default function App() {
     if (chosenFile.type && !isImageMime && !hasAllowedExtension(chosenFile.name)) {
       return "Unsupported format. Use JPG, PNG, WebP, GIF, TIFF, AVIF, or SVG.";
     }
+
+    if (isBatch) {
+      const lowerName = (chosenFile.name || "").toLowerCase();
+      const isGif = chosenFile.type === "image/gif" || lowerName.endsWith(".gif");
+      const isAvif = chosenFile.type === "image/avif" || lowerName.endsWith(".avif");
+
+      if ((isGif || isAvif) && chosenFile.size > 5 * 1024 * 1024) {
+        return "In batch mode, GIF and AVIF files must be 5 MB or smaller.";
+      }
+      if (chosenFile.size > 10 * 1024 * 1024) {
+        return "In batch mode, each file must be 10 MB or smaller.";
+      }
+    }
+
     return null;
   }
 
@@ -146,13 +160,13 @@ export default function App() {
       return;
     }
 
-    // Single-file mode (preserves side-by-side studio comparison)
+    // Single-file mode (preserves side-by-side studio comparison, no size limit)
     if (chosenFiles.length === 1) {
       clearBatchPreviews();
       setBatchItems([]);
 
       const singleFile = chosenFiles[0];
-      const validationError = validateFileChoice(singleFile);
+      const validationError = validateFileChoice(singleFile, false);
       if (validationError) {
         setError(validationError);
         if (inputElement) inputElement.value = "";
@@ -178,11 +192,11 @@ export default function App() {
     }
 
     const newBatch = filesToQueue.map((itemFile, idx) => {
-      const validationError = validateFileChoice(itemFile);
+      const validationError = validateFileChoice(itemFile, true);
       const previewUrl = validationError ? "" : URL.createObjectURL(itemFile);
       if (previewUrl) batchPreviewsRef.current.push(previewUrl);
 
-     return {
+      return {
         id: `${Date.now()}-${idx}-${itemFile.name}`,
         file: itemFile,
         previewUrl,
@@ -205,29 +219,37 @@ export default function App() {
     setError("");
 
     // If no batch exists and a single file is added, use single-file mode
-    if (batchItems.length === 0 && chosenFiles.length === 1) {
+    if (batchItems.length === 0 && !file && chosenFiles.length === 1) {
       handleSelectedFiles(fileList, inputElement);
       return;
     }
 
-    // If adding a single file while a single-file preview exists, convert to batch
-    if (batchItems.length === 0 && file && chosenFiles.length === 1) {
-      const validationError = validateFileChoice(file);
-      const existingPreview = URL.createObjectURL(file);
-      batchPreviewsRef.current.push(existingPreview);
+    // If adding file(s) while a single-file preview exists, convert to batch
+    if (batchItems.length === 0 && file) {
+      const existingError = validateFileChoice(file, true);
+      const existingPreview = existingError ? "" : URL.createObjectURL(file);
+      if (existingPreview) batchPreviewsRef.current.push(existingPreview);
 
       const existingItem = {
         id: `${Date.now()}-existing-${file.name}`,
         file,
-        previewUrl: validationError ? "" : existingPreview,
+        previewUrl: existingPreview,
         previewFailed: false,
-        status: validationError ? "error" : "pending",
-        error: validationError || "",
+        status: existingError ? "error" : "pending",
+        progress: existingError ? 100 : 0,
+        error: existingError || "",
         result: null
       };
 
-      const newItems = chosenFiles.map((itemFile, idx) => {
-        const err = validateFileChoice(itemFile);
+      const remainingForNew = MAX_BATCH_FILES - 1;
+      let filesToAdd = chosenFiles;
+      if (chosenFiles.length > remainingForNew) {
+        setError(`Only ${remainingForNew} more image(s) can be added (max ${MAX_BATCH_FILES} per batch).`);
+        filesToAdd = chosenFiles.slice(0, remainingForNew);
+      }
+
+      const newItems = filesToAdd.map((itemFile, idx) => {
+        const err = validateFileChoice(itemFile, true);
         const previewUrl = err ? "" : URL.createObjectURL(itemFile);
         if (previewUrl) batchPreviewsRef.current.push(previewUrl);
         return {
@@ -236,6 +258,7 @@ export default function App() {
           previewUrl,
           previewFailed: false,
           status: err ? "error" : "pending",
+          progress: err ? 100 : 0,
           error: err || "",
           result: null
         };
@@ -263,7 +286,7 @@ export default function App() {
     }
 
     const appendedItems = filesToAdd.map((itemFile, idx) => {
-      const validationError = validateFileChoice(itemFile);
+      const validationError = validateFileChoice(itemFile, true);
       const previewUrl = validationError ? "" : URL.createObjectURL(itemFile);
       if (previewUrl) batchPreviewsRef.current.push(previewUrl);
 
@@ -273,6 +296,7 @@ export default function App() {
         previewUrl,
         previewFailed: false,
         status: validationError ? "error" : "pending",
+        progress: validationError ? 100 : 0,
         error: validationError || "",
         result: null
       };
@@ -319,25 +343,133 @@ export default function App() {
     return () => window.removeEventListener("paste", handlePaste);
   }, [viewedImage]);
 
- async function uploadFileRequest(targetFile, onProgress) {
+  async function isAnimatedWebpFile(targetFile) {
+    const lowerName = (targetFile.name || "").toLowerCase();
+    if (targetFile.type !== "image/webp" && !lowerName.endsWith(".webp")) {
+      return false;
+    }
+    try {
+      const headText = await targetFile.slice(0, 128).text();
+      return headText.includes("ANIM");
+    } catch {
+      return false;
+    }
+  }
+
+  async function prepareFileForUpload(targetFile, uploadMode) {
+    const lowerName = (targetFile.name || "").toLowerCase();
+    const isGif = targetFile.type === "image/gif" || lowerName.endsWith(".gif");
+    const isTiff =
+      targetFile.type === "image/tiff" ||
+      lowerName.endsWith(".tif") ||
+      lowerName.endsWith(".tiff");
+    const isSvg = targetFile.type === "image/svg+xml" || lowerName.endsWith(".svg");
+
+    // GIF (animated frames) & TIFF (browsers don't render TIFF in canvas) go directly to backend
+    if (isGif || isTiff) {
+      return { uploadFile: targetFile, meta: null };
+    }
+
+    // Preserve animated WebP frames directly on backend
+    if (await isAnimatedWebpFile(targetFile)) {
+      return { uploadFile: targetFile, meta: null };
+    }
+
+    // Pre-optimize oversized SVG (>1.5MB) or large single JPG/PNG/WebP/AVIF (>2MB)
+    // in browser at crisp 4K max so Render 512MB RAM never crashes
+    const shouldPreOptimize =
+      (isSvg && targetFile.size > 1.5 * 1024 * 1024) ||
+      (uploadMode === "single" && targetFile.size > 2 * 1024 * 1024);
+
+    if (!shouldPreOptimize) {
+      return { uploadFile: targetFile, meta: null };
+    }
+
+    const objectUrl = URL.createObjectURL(targetFile);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error("Browser could not pre-render image."));
+        image.src = objectUrl;
+      });
+
+      const maxDim = isSvg ? 2560 : 3840;
+      const rawW = img.naturalWidth || 1600;
+      const rawH = img.naturalHeight || 1600;
+      const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+      const width = Math.max(1, Math.round(rawW * scale));
+      const height = Math.max(1, Math.round(rawH * scale));
+
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, width, height);
+
+      let blob = await new Promise((resolve) =>
+        canvas.toBlob(resolve, "image/webp", 0.92)
+      );
+      let outType = "image/webp";
+      let outExt = ".webp";
+
+      if (!blob) {
+        blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        outType = "image/png";
+        outExt = ".png";
+      }
+
+      if (!blob) return { uploadFile: targetFile, meta: null };
+
+      if (blob.size >= targetFile.size && !isSvg && targetFile.size <= 5 * 1024 * 1024) {
+        return { uploadFile: targetFile, meta: null };
+      }
+
+      const rawExt = lowerName.includes(".") ? lowerName.slice(lowerName.lastIndexOf(".") + 1) : "";
+      const detectedClientFormat = rawExt === "jpeg" ? "jpeg" : rawExt || "png";
+      const baseName = targetFile.name.replace(/\.[^.]+$/, "") || "image";
+      const preparedFile = new File([blob], `${baseName}${outExt}`, { type: outType });
+
+      return {
+        uploadFile: preparedFile,
+        meta: {
+          originalFileName: targetFile.name,
+          originalFormat: detectedClientFormat,
+          originalSize: String(targetFile.size)
+        }
+      };
+    } catch {
+      return { uploadFile: targetFile, meta: null };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  async function uploadFileRequest(targetFile, onProgress, uploadMode = "single") {
+    const { uploadFile, meta } = await prepareFileForUpload(targetFile, uploadMode);
+
     const attemptUpload = () =>
       new Promise((resolve, reject) => {
         const formData = new FormData();
-        formData.append("image", targetFile);
+        if (meta) {
+          formData.append("clientPreOptimized", "true");
+          formData.append("clientOriginalFileName", meta.originalFileName);
+          formData.append("clientOriginalFormat", meta.originalFormat);
+          formData.append("clientOriginalSize", meta.originalSize);
+        }
+        formData.append("image", uploadFile);
 
         const xhr = new XMLHttpRequest();
-        xhr.open("POST", `${API_BASE_URL}/api/images/upload`);
+        xhr.open("POST", `${API_BASE_URL}/api/images/upload?mode=${uploadMode}`);
 
         xhr.upload.onprogress = (event) => {
           if (event.lengthComputable && onProgress) {
-            // 0% -> 80% = file upload to server
             const percent = Math.max(5, Math.min(80, Math.round((event.loaded / event.total) * 80)));
             onProgress(percent);
           }
         };
 
         xhr.upload.onload = () => {
-          // 88% = upload done, backend Sharp is converting to WebP
           onProgress?.(88);
         };
 
@@ -392,7 +524,7 @@ export default function App() {
     setStatusMessage("");
 
     try {
-      const data = await uploadFileRequest(file);
+      const data = await uploadFileRequest(file, null, "single");
       setUploadedImage(data.image);
       setStatusMessage(data.message || "Processed image successfully.");
       if (fileInputRef.current) {
@@ -420,14 +552,17 @@ export default function App() {
       );
 
       try {
-        const data = await uploadFileRequest(item.file, (percent) => {
-          setBatchItems((prev) =>
-            prev.map((entry) =>
-              entry.id === item.id ? { ...entry, progress: percent } : entry
-            )
-          );
-        });
-
+        const data = await uploadFileRequest(
+          item.file,
+          (percent) => {
+            setBatchItems((prev) =>
+              prev.map((entry) =>
+                entry.id === item.id ? { ...entry, progress: percent } : entry
+              )
+            );
+          },
+          "batch"
+        );
         setBatchItems((prev) =>
           prev.map((entry) =>
             entry.id === item.id
@@ -469,6 +604,7 @@ export default function App() {
     const failedItems = batchItems.filter((item) => item.status === "error");
     await runBatchQueue(failedItems);
   }
+
   function handleDownload(imageId) {
     if (!imageId) return;
     const link = document.createElement("a");
@@ -544,7 +680,6 @@ export default function App() {
     setLoading(true);
     setError("");
 
-    // Delete uploaded images from server
     for (const item of doneItems) {
       try {
         await fetch(`${API_BASE_URL}/api/images/${item.result._id}`, {
@@ -774,7 +909,7 @@ export default function App() {
                   ? "Click or drop to select a different batch"
                   : file
                     ? `${formatSize(file.size)} · Click, drop, or press Ctrl+V to replace`
-                    : " Supports JPG, PNG, WebP, GIF, TIFF, AVIF, SVG · Max 10 MB per file (GIF/AVIF 5 MB, SVG 2 MB) · Up to 20 images" }
+                    : "Single image: No size limit · Batch (up to 20): Max 10 MB/file (GIF/AVIF 5 MB)"}
               </span>
             </span>
             <span className="dropzone-cta">
@@ -947,7 +1082,7 @@ export default function App() {
                     + Add more
                   </label>
 
-                 {batchPendingCount > 0 && (
+                  {batchPendingCount > 0 && (
                     <button
                       type="button"
                       className="btn-primary btn-compact"
@@ -974,7 +1109,6 @@ export default function App() {
                     >
                       Retry failed ({batchErrorCount})
                     </button>
-                  
                   )}
 
                   {batchDoneItems.length > 0 && (
@@ -1065,6 +1199,7 @@ export default function App() {
                         </span>
                       </div>
 
+                      {/* Thin progress bar below size/savings and above action icons */}
                       <div
                         className={`batch-progress-track status-${item.status}`}
                         role="progressbar"
@@ -1092,10 +1227,6 @@ export default function App() {
                       </div>
 
                       <div className="batch-row-actions">
-                        {item.status === "uploading" && (
-                          <span className="batch-spinner" aria-label="Converting" />
-                        )}
-
                         {item.status === "done" && resImg && (
                           <>
                             <button
@@ -1307,166 +1438,165 @@ export default function App() {
           )}
         </section>
 
-      {viewedImage && (
-  <div
-    className="modal-backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="modal-image-title"
-    onClick={() => setViewedImage(null)}
-  >
-    <div className="modal-card modal-card-wide" onClick={(e) => e.stopPropagation()}>
-      <div className="modal-header">
-        <h2 id="modal-image-title">Converted Image Details</h2>
-        <div className="modal-actions">
-          <button
-            type="button"
-            className="icon-btn icon-close"
-            title="Close"
-            aria-label="Close details"
+        {viewedImage && (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="modal-image-title"
             onClick={() => setViewedImage(null)}
           >
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
-        </div>
-      </div>
+            <div className="modal-card modal-card-wide" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <h2 id="modal-image-title">Converted Image Details</h2>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="icon-btn icon-close"
+                    title="Close"
+                    aria-label="Close details"
+                    onClick={() => setViewedImage(null)}
+                  >
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
 
-      {/* Savings banner — unchanged style */}
-      <div className="savings-banner">
-        <div className="size-compare">
-          <span>{formatSize(viewedImage.originalSize)}</span>
-          <span className="arrow" aria-hidden="true">→</span>
-          <strong>{formatSize(viewedImage.finalSize ?? viewedImage.convertedSize)}</strong>
-        </div>
-        <span className="savings-pill">
-          {getSavingsBadge(
-            viewedImage.originalSize,
-            viewedImage.finalSize ?? viewedImage.convertedSize,
-            viewedImage.wasOptimized
-          )}
-        </span>
-      </div>
+              {/* Savings banner */}
+              <div className="savings-banner">
+                <div className="size-compare">
+                  <span>{formatSize(viewedImage.originalSize)}</span>
+                  <span className="arrow" aria-hidden="true">→</span>
+                  <strong>{formatSize(viewedImage.finalSize ?? viewedImage.convertedSize)}</strong>
+                </div>
+                <span className="savings-pill">
+                  {getSavingsBadge(
+                    viewedImage.originalSize,
+                    viewedImage.finalSize ?? viewedImage.convertedSize,
+                    viewedImage.wasOptimized
+                  )}
+                </span>
+              </div>
 
-      {/* Side-by-side Original vs Converted */}
-      <div className="modal-compare">
-        {/* LEFT: Original */}
-        <div className="compare-card preview-card">
-          <div className="compare-header">
-            <div className="compare-title-group">
-              <span className="card-badge original-badge">Original</span>
-              <span className="file-meta" title={viewedImage.originalFileName}>
-                {viewedImage.originalFileName || viewedImage.fileName || "—"}
-              </span>
+              {/* Side-by-side Original vs Converted */}
+              <div className="modal-compare">
+                {/* LEFT: Original */}
+                <div className="compare-card preview-card">
+                  <div className="compare-header">
+                    <div className="compare-title-group">
+                      <span className="card-badge original-badge">Original</span>
+                      <span className="file-meta" title={viewedImage.originalFileName}>
+                        {viewedImage.originalFileName || viewedImage.fileName || "—"}
+                      </span>
+                    </div>
+                    <span className="size-tag">{formatSize(viewedImage.originalSize)}</span>
+                  </div>
+
+                  <div className="studio-frame modal-frame">
+                    <img
+                      src={`${API_BASE_URL}${viewedImage.imageUrl}`}
+                      alt="Original"
+                    />
+                  </div>
+
+                  <dl className="stats-grid">
+                    <div>
+                      <dt>Format</dt>
+                      <dd>{(viewedImage.originalFormat || "—").toUpperCase()}</dd>
+                    </div>
+                    <div>
+                      <dt>Dimensions</dt>
+                      <dd>
+                        {viewedImage.width && viewedImage.height
+                          ? `${viewedImage.width} × ${viewedImage.height} px`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Uploaded on</dt>
+                      <dd>
+                        {viewedImage.createdAt
+                          ? new Date(viewedImage.createdAt).toLocaleString()
+                          : "—"}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+
+                {/* RIGHT: Converted */}
+                <div className="compare-card result">
+                  <div className="compare-header">
+                    <div className="compare-title-group">
+                      <span className="result-check" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      </span>
+                      <span className="file-meta" title={getConvertedFileName(viewedImage)}>
+                        {getConvertedFileName(viewedImage)}
+                      </span>
+                    </div>
+                    <div className="result-header-actions">
+                      <span className="size-tag">
+                        {formatSize(viewedImage.finalSize ?? viewedImage.convertedSize)}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn icon-download"
+                        title="Download WebP"
+                        aria-label="Download converted WebP"
+                        onClick={() => handleDownload(viewedImage._id)}
+                      >
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                          <polyline points="7 10 12 15 17 10" />
+                          <line x1="12" y1="15" x2="12" y2="3" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="studio-frame modal-frame">
+                    <img
+                      src={`${API_BASE_URL}${viewedImage.imageUrl}`}
+                      alt={getConvertedFileName(viewedImage)}
+                    />
+                  </div>
+
+                  <dl className="stats-grid">
+                    <div>
+                      <dt>Format</dt>
+                      <dd>
+                        {viewedImage.isAnimated
+                          ? `${(viewedImage.format || "webp").toUpperCase()} (animated)`
+                          : (viewedImage.format || "webp").toUpperCase()}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Dimensions</dt>
+                      <dd>
+                        {viewedImage.width && viewedImage.height
+                          ? `${viewedImage.width} × ${viewedImage.height} px`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Uploaded on</dt>
+                      <dd>
+                        {viewedImage.createdAt
+                          ? new Date(viewedImage.createdAt).toLocaleString()
+                          : "—"}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
             </div>
-            <span className="size-tag">{formatSize(viewedImage.originalSize)}</span>
           </div>
-
-          <div className="studio-frame modal-frame">
-            <img
-              src={`${API_BASE_URL}${viewedImage.imageUrl}`}
-              alt="Original"
-            />
-          </div>
-
-          <dl className="stats-grid">
-            <div>
-              <dt>Format</dt>
-              <dd>{(viewedImage.originalFormat || "—").toUpperCase()}</dd>
-            </div>
-            <div>
-              <dt>Dimensions</dt>
-              <dd>
-                {viewedImage.width && viewedImage.height
-                  ? `${viewedImage.width} × ${viewedImage.height} px`
-                  : "—"}
-              </dd>
-            </div>
-            <div>
-              <dt>Uploaded on</dt>
-              <dd>
-                {viewedImage.createdAt
-                  ? new Date(viewedImage.createdAt).toLocaleString()
-                  : "—"}
-              </dd>
-            </div>
-          </dl>
-        </div>
-
-        {/* RIGHT: Converted */}
-        <div className="compare-card result">
-                   <div className="compare-header">
-            <div className="compare-title-group">
-              <span className="result-check" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              </span>
-              <span className="file-meta" title={getConvertedFileName(viewedImage)}>
-                {getConvertedFileName(viewedImage)}
-              </span>
-            </div>
-            <div className="result-header-actions">
-              <span className="size-tag">
-                {formatSize(viewedImage.finalSize ?? viewedImage.convertedSize)}
-              </span>
-              <button
-                type="button"
-                className="icon-btn icon-download"
-                title="Download WebP"
-                aria-label="Download converted WebP"
-                onClick={() => handleDownload(viewedImage._id)}
-              >
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" y1="15" x2="12" y2="3" />
-                </svg>
-              </button>
-            </div>
-          </div>
-
-          <div className="studio-frame modal-frame">
-            <img
-              src={`${API_BASE_URL}${viewedImage.imageUrl}`}
-              alt={getConvertedFileName(viewedImage)}
-            />
-          </div>
-
-          <dl className="stats-grid">
-            <div>
-              <dt>Format</dt>
-              <dd>
-                {viewedImage.isAnimated
-                  ? `${(viewedImage.format || "webp").toUpperCase()} (animated)`
-                  : (viewedImage.format || "webp").toUpperCase()}
-              </dd>
-            </div>
-            <div>
-              <dt>Dimensions</dt>
-              <dd>
-                {viewedImage.width && viewedImage.height
-                  ? `${viewedImage.width} × ${viewedImage.height} px`
-                  : "—"}
-              </dd>
-            </div>
-            <div>
-              <dt>Uploaded on</dt>
-              <dd>
-                {viewedImage.createdAt
-                  ? new Date(viewedImage.createdAt).toLocaleString()
-                  : "—"}
-              </dd>
-            </div>
-            
-          </dl>
-        </div>
-      </div>
-    </div>
-  </div>
-)}
+        )}
       </main>
     </div>
   );

@@ -17,7 +17,7 @@ sharp.cache(false);
 sharp.concurrency(1);
 
 const MAX_ANIMATED_FRAMES = 150;       // Max frames for animated images
-const TARGET_MAX_BYTES = 150 * 1024;   // 150 KB target output size (without changing dimensions)
+const TARGET_MAX_BYTES = 150 * 1024;   // 150 KB target output size (without hurting quality)
 
 // Verified native input formats supported by this Sharp/libvips build.
 const ALLOWED_FORMATS = new Set([
@@ -30,11 +30,12 @@ const ALLOWED_FORMATS = new Set([
     "heif" // Covers AVIF (and HEIC if an HEVC decoder is present)
 ]);
 
-// Stream uploaded files to OS temp directory so unlimited-size uploads don't exhaust RAM.
+// Stream uploaded files to OS temp directory; single mode allows up to 100 MB, batch mode enforces 10 MB inside route.
 const upload = multer({
     dest: os.tmpdir(),
     limits: {
-        files: 1
+        files: 1,
+        fileSize: 100 * 1024 * 1024
     }
 });
 
@@ -65,15 +66,25 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-   if (!req.file.size || req.file.size === 0) {
+        if (!req.file.size || req.file.size === 0) {
             return res.status(400).json({
                 success: false,
                 message: "The uploaded file is empty."
             });
         }
 
-        // Pre-check file header on Render 512 MB free tier BEFORE Sharp parses huge SVGs/AVIFs
-        if (process.env.RENDER && req.file.size > 2 * 1024 * 1024) {
+        const uploadMode = req.query.mode === "batch" ? "batch" : "single";
+        const isBatchMode = uploadMode === "batch";
+
+        // Enforce batch-only safety limits (single mode allows large uploads)
+        if (isBatchMode && req.file.size > 10 * 1024 * 1024) {
+            return res.status(400).json({
+                success: false,
+                message: "Batch upload limit is 10 MB per image."
+            });
+        }
+
+        if (process.env.RENDER && isBatchMode && req.file.size > 2 * 1024 * 1024) {
             const handle = await fs.open(req.file.path, "r");
             const headBuf = Buffer.alloc(1024);
             const { bytesRead } = await handle.read(headBuf, 0, 1024, 0);
@@ -88,7 +99,7 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             if (isSvgInput) {
                 return res.status(400).json({
                     success: false,
-                    message: "SVG files over 2 MB exceed the free 512 MB server memory limit."
+                    message: "In batch mode, SVG files over 2 MB exceed the free 512 MB server memory limit."
                 });
             }
 
@@ -96,23 +107,25 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             if (req.file.size > 5 * 1024 * 1024 && isAvifInput) {
                 return res.status(400).json({
                     success: false,
-                    message: "AVIF files over 5 MB exceed the free 512 MB server memory limit."
+                    message: "In batch mode, AVIF files over 5 MB exceed the free 512 MB server memory limit."
                 });
             }
         }
 
-        // Step 1: Inspect the actual file bytes with Sharp (unlimited pixels, ignore harmless EXIF warnings).
+        const pixelLimit = process.env.RENDER ? 60_000_000 : false;
+
+        // Step 1: Inspect the actual file bytes with Sharp (ignore harmless EXIF warnings).
         let metadata;
         try {
             metadata = await sharp(req.file.path, {
-                limitInputPixels: false,
+                limitInputPixels: pixelLimit,
                 failOn: "none"
             }).metadata();
         } catch (readError) {
             console.error("Sharp metadata error:", readError.message);
             return res.status(400).json({
                 success: false,
-                message: "Invalid or corrupted image file. Please upload a supported image."
+                message: "Invalid, corrupted, or ultra-high-resolution image (>60 MP on free server)."
             });
         }
 
@@ -123,16 +136,12 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             });
         }
 
-       // Step 2: Format-specific safety checks.
+        // Step 2: Format-specific safety checks.
         if (metadata.format === "svg") {
-            if (process.env.RENDER && req.file.size > 2 * 1024 * 1024) {
-                return res.status(400).json({
-                    success: false,
-                    message: "SVG files over 2 MB exceed the free 512 MB server memory limit."
-                });
-            }
-            const svgBuffer = await fs.readFile(req.file.path);
-            if (!validateSvgSafety(svgBuffer)) {
+            let svgBuffer = await fs.readFile(req.file.path);
+            const isSafeSvg = validateSvgSafety(svgBuffer);
+            svgBuffer = null; // Free RAM immediately before Sharp rasterizes
+            if (!isSafeSvg) {
                 return res.status(400).json({
                     success: false,
                     message: "SVG file contains unsafe scripts or external references and was rejected."
@@ -140,11 +149,15 @@ router.post("/upload", upload.single("image"), async (req, res) => {
             }
         }
 
-
-        if (metadata.format === "heif" && process.env.RENDER && req.file.size > 5 * 1024 * 1024) {
+        if (
+            isBatchMode &&
+            process.env.RENDER &&
+            (metadata.format === "heif" || metadata.format === "gif") &&
+            req.file.size > 5 * 1024 * 1024
+        ) {
             return res.status(400).json({
                 success: false,
-                message: "AVIF files over 5 MB exceed the free 512 MB server memory limit."
+                message: "In batch mode, GIF and AVIF files over 5 MB exceed the free 512 MB server memory limit."
             });
         }
 
@@ -158,10 +171,11 @@ router.post("/upload", upload.single("image"), async (req, res) => {
                 message: `Animated image exceeds the maximum limit of ${MAX_ANIMATED_FRAMES} frames.`
             });
         }
-// Step 3: Configure Sharp options based on format (unlimited pixels + streaming read).
+
+        // Step 3: Configure Sharp options based on format (streaming read + safe pixel cap).
         const needsRotation = Boolean(metadata.orientation && metadata.orientation > 1);
         const sharpOptions = {
-            limitInputPixels: false,
+            limitInputPixels: pixelLimit,
             failOn: "none",
             sequentialRead: !needsRotation && !isAnimated && metadata.format !== "svg"
         };
@@ -174,16 +188,32 @@ router.post("/upload", upload.single("image"), async (req, res) => {
         }
 
         const originalSize = req.file.size;
-        const isAlreadyWebp = metadata.format === "webp";
+        const isClientPreOptimized = req.body?.clientPreOptimized === "true";
+        const parsedClientSize = Number.parseInt(req.body?.clientOriginalSize, 10);
+        const hasValidClientMeta =
+            isClientPreOptimized &&
+            Number.isFinite(parsedClientSize) &&
+            parsedClientSize > 0;
+
+        const effectiveOriginalSize = hasValidClientMeta ? parsedClientSize : originalSize;
+        const isAlreadyWebp = !hasValidClientMeta && metadata.format === "webp";
         const totalPixels = (metadata.width || 0) * (metadata.height || 0);
         const isHeavyImage = originalSize > 1.5 * 1024 * 1024 || totalPixels > 12_000_000;
-        const encodingEffort = isHeavyImage ? 1 : 3;
-const detectedFormat =
+        const encodingEffort = isHeavyImage ? (uploadMode === "single" ? 2 : 1) : 3;
+
+        const detectedFormat =
             metadata.format === "heif" && metadata.compression === "av1"
                 ? "avif"
                 : metadata.format === "heif"
                     ? "heic"
                     : metadata.format;
+
+        const allowedClientFormats = new Set(["jpg", "jpeg", "jfif", "png", "webp", "avif", "svg"]);
+        const rawClientFmt = String(req.body?.clientOriginalFormat || "").toLowerCase();
+        const effectiveOriginalFormat =
+            hasValidClientMeta && allowedClientFormats.has(rawClientFmt)
+                ? rawClientFmt
+                : detectedFormat;
 
         const finalFormat = "webp";
         const fileExtension = ".webp";
@@ -194,8 +224,7 @@ const detectedFormat =
         const fileName = `${crypto.randomUUID()}${fileExtension}`;
         outputPath = path.join(uploadDirectory, fileName);
 
-        // Step 4 & 5: Convert to WebP.
-        // Heavy files (>1.5MB or >12MP) stream directly to disk (.toFile) to avoid V8 RAM spikes.
+        // Step 4 & 5: Convert to WebP (Preserve crisp quality, ensure smaller than original).
         let outputInfo;
         let wasOptimized = true;
         let finalSize;
@@ -216,20 +245,46 @@ const detectedFormat =
             if (isHeavyImage && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
                 outputInfo = await basePipeline
                     .webp({
-                        quality: 65,
-                        alphaQuality: 80,
+                        quality: uploadMode === "single" ? 80 : 75,
+                        alphaQuality: 85,
                         effort: encodingEffort,
                         smartSubsample: true
                     })
                     .toFile(outputPath);
 
                 finalSize = outputInfo.size;
+
+                // Ensure output is smaller than original without damaging quality
+                if (finalSize >= effectiveOriginalSize && !isAnimated) {
+                    let retryPipeline = sharp(req.file.path, sharpOptions);
+                    if (needsRotation) retryPipeline = retryPipeline.rotate();
+                    if (totalPixels > 16_000_000) {
+                        retryPipeline = retryPipeline.resize({
+                            width: 3840,
+                            height: 3840,
+                            fit: "inside",
+                            withoutEnlargement: true
+                        });
+                    }
+                    const retryInfo = await retryPipeline
+                        .webp({
+                            quality: 70,
+                            alphaQuality: 80,
+                            effort: 2,
+                            smartSubsample: true
+                        })
+                        .toFile(outputPath);
+                    finalSize = retryInfo.size;
+                    outputInfo = retryInfo;
+                }
+
                 wasOptimized = true;
             } else {
+                // High-quality first pass (0 visible quality loss)
                 let firstPass = await basePipeline
                     .webp({
-                        quality: 75,
-                        alphaQuality: 80,
+                        quality: 80,
+                        alphaQuality: 85,
                         effort: encodingEffort,
                         smartSubsample: true
                     })
@@ -252,19 +307,20 @@ const detectedFormat =
                         .toBuffer({ resolveWithObject: true });
 
                     if (losslessPass.data.length < convertedBuffer.length) {
+                        convertedBuffer = null;
                         convertedBuffer = losslessPass.data;
                         outputInfo = losslessPass.info;
                     }
                     losslessPass = null;
                 }
 
-                // For normal images (> 150 KB), run at most 1-2 fast passes
-                if (!isHeavyImage && convertedBuffer.length > TARGET_MAX_BYTES && (!isAlreadyWebp || originalSize > TARGET_MAX_BYTES)) {
-                    const qualitiesToTry = isAnimated
-                        ? [55]
-                        : convertedBuffer.length > 350 * 1024
-                            ? [48]
-                            : [60, 48];
+                // Gentle quality step-down (floor = 72) so quality is NEVER damaged
+                const needsSmaller =
+                    convertedBuffer.length > TARGET_MAX_BYTES ||
+                    convertedBuffer.length >= effectiveOriginalSize;
+
+                if (!isHeavyImage && needsSmaller && !isAlreadyWebp) {
+                    const qualitiesToTry = isAnimated ? [65] : [75, 72];
 
                     for (const quality of qualitiesToTry) {
                         let qPipeline = sharp(req.file.path, sharpOptions);
@@ -273,7 +329,7 @@ const detectedFormat =
                         let qPass = await qPipeline
                             .webp({
                                 quality,
-                                alphaQuality: 75,
+                                alphaQuality: 80,
                                 effort: 2,
                                 smartSubsample: true
                             })
@@ -286,7 +342,10 @@ const detectedFormat =
                         }
                         qPass = null;
 
-                        if (convertedBuffer.length <= TARGET_MAX_BYTES) {
+                        if (
+                            convertedBuffer.length <= TARGET_MAX_BYTES &&
+                            convertedBuffer.length < effectiveOriginalSize
+                        ) {
                             break;
                         }
                     }
@@ -295,8 +354,7 @@ const detectedFormat =
                 const convertedWebpSize = convertedBuffer.length;
                 wasOptimized =
                     !isAlreadyWebp ||
-                    originalSize > TARGET_MAX_BYTES ||
-                    convertedWebpSize < originalSize;
+                    convertedWebpSize < effectiveOriginalSize;
 
                 if (wasOptimized) {
                     await fs.writeFile(outputPath, convertedBuffer);
@@ -330,9 +388,11 @@ const detectedFormat =
             });
         }
 
-        const originalFileName = path
-            .basename(req.file.originalname || "uploaded-image")
-            .slice(0, 180);
+        const rawOriginalName =
+            (hasValidClientMeta && req.body?.clientOriginalFileName) ||
+            req.file.originalname ||
+            "uploaded-image";
+        const originalFileName = path.basename(rawOriginalName).slice(0, 180);
 
         const finalWidth = wasOptimized
             ? (outputInfo.width || metadata.width)
@@ -353,8 +413,8 @@ const detectedFormat =
             format: finalFormat,
             width: finalWidth,
             height: finalHeight,
-            originalFormat: detectedFormat,
-            originalSize,
+            originalFormat: effectiveOriginalFormat,
+            originalSize: effectiveOriginalSize,
             finalSize,
             convertedSize: finalSize,
             wasOptimized,
@@ -648,6 +708,8 @@ router.use((error, req, res, next) => {
         let message = error.message;
         if (error.code === "LIMIT_FILE_COUNT") {
             message = "Please upload only one image at a time.";
+        } else if (error.code === "LIMIT_FILE_SIZE") {
+            message = "File exceeds the 100 MB upload limit.";
         }
         return res.status(400).json({ success: false, message });
     }
